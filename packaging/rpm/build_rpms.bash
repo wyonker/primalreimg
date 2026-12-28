@@ -1,5 +1,5 @@
 #!/bin/bash
-#Version 1.00.10
+#Version 1.01.00
 #2026-12-28
 # Author:  Will Yonker
 # License: AGPL 3.0 or later (see LICENSE)
@@ -11,7 +11,7 @@
 #   packaging/rpm/build_rpms.bash --local        build on this machine with rpmbuild; installs the
 #                                                built primal-dcmtk and -devel (needed to build
 #                                                prim_server; with sudo unless run as root) and needs
-#                                                the BuildRequires installed.  install.bash uses this.
+#                                                the BuildRequires installed.
 #   --dcmtk <file>                               the DCMTK source (dcmtk-<version>.tar.gz) to build
 #                                                from; otherwise dcmtk-<version>.tar.gz in the top
 #                                                folder or packaging/rpm/out, else it is downloaded
@@ -24,7 +24,8 @@
 #
 # mock: dnf install mock (EPEL) and add yourself to the mock group.  Results go to packaging/rpm/out/<target>/
 # (out/local/ with --local).
-# The primal version is etc/primal/primal.version; DCMTK's version and SHA-256 are install.bash's.
+# The primal version is etc/primal/primal.version; DCMTK's version and SHA-256 are below: to move
+# to another release, change them together with primal-dcmtk.spec and primal.spec, after testing prim_server with it.
 
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -32,15 +33,15 @@ REPO=$(cd "$HERE/../.." && pwd)
 OUT="$HERE/out"
 TOP="$OUT/rpmbuild"
 
-DCMTK_VERSION=$(sed -n 's/^DCMTK_VERSION="\(.*\)"$/\1/p' "$REPO/install.bash")
-DCMTK_SHA256=$(sed -n 's/^DCMTK_SHA256="\(.*\)"$/\1/p' "$REPO/install.bash")
+DCMTK_VERSION="3.7.1"
+DCMTK_SHA256="eb8ea1ae79a8423033efec28ebb2306a2bbb9d59bad1c6e529f3d50015276afc"
 DCMTK_URL="https://dicom.offis.de/download/dcmtk/dcmtk${DCMTK_VERSION//./}/dcmtk-${DCMTK_VERSION}.tar.gz"
 VERSION=$(head -1 "$REPO/etc/primal/primal.version" | tr -d '\r[:space:]')
 SPEC_DCMTK_VERSION=$(sed -n 's/^Version:[[:space:]]*//p' "$HERE/primal-dcmtk.spec")
 
 fDie() { echo "ERROR:  $1" >&2; exit 1; }
 [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]] || fDie "etc/primal/primal.version ('$VERSION') is not a version number."
-[ "$DCMTK_VERSION" == "$SPEC_DCMTK_VERSION" ] || fDie "install.bash builds DCMTK $DCMTK_VERSION but primal-dcmtk.spec is $SPEC_DCMTK_VERSION; change them together."
+[ "$DCMTK_VERSION" == "$SPEC_DCMTK_VERSION" ] || fDie "build_rpms.bash builds DCMTK $DCMTK_VERSION but primal-dcmtk.spec is $SPEC_DCMTK_VERSION; change them together."
 grep -q "^%global dcmtk_version $DCMTK_VERSION\$" "$HERE/primal.spec" || fDie "primal.spec's dcmtk_version is not $DCMTK_VERSION."
 
 LOCAL=0
@@ -126,7 +127,7 @@ then
 fi
 
 #The files the packages are built from, as they are in this working tree.
-FILES="LICENSE CHANGELOG.md etc/primal/primal.db etc/primal/primal.version etc/primal/keyimage.conf.example etc/primal/config.php
+FILES="LICENSE CHANGELOG.md install.bash migrate_layout.bash etc/primal/primal.db etc/primal/primal.version etc/primal/keyimage.conf.example etc/primal/config.php
 	home/source/prim_server.cpp home/source/file_crypto.cpp home/source/file_crypto.h home/source/get_key_image.bash
 	home/dicom/install/install.sql home/dicom/install/db home/dicom/install/primal_db.bash var/www/html/primal
 	packaging/rpm/prim_server.service packaging/rpm/primal.sudoers packaging/rpm/primal.logrotate

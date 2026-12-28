@@ -1,6 +1,6 @@
 # file_crypto — Deployment & Key-Management Controls
 
-Version 1.03.00, 2026-12-28
+Version 1.03.01, 2026-12-28
 
 Operational controls for `file_crypto.cpp` that live **outside** the binary.
 The code enforces the host-side half (TLS fetch, certificate-checked with a CA,
@@ -19,7 +19,7 @@ chosen to NOT depend on that team where possible.
 What PRIMAL now does for you; the sections below are the background and the
 controls that stay yours.
 
-- **Making the key.** `install.bash` checks for one. With none (no `MK` row and
+- **Making the key.** `primal_setup` checks for one. With none (no `MK` row and
   no key server), it asks to make one (64 hex characters from /dev/urandom, into
   `primal.config` row `MK`); unattended, `PRIMAL_CREATE_KEY=yes`. Escrow it as
   in §2 straight away.

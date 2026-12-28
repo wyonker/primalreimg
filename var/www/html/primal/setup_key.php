@@ -1,6 +1,6 @@
 <?php
 	//License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.00.03
+	//Version 1.00.04
 	//2026-12-28
 	//The encryption key (security level 254): where the master key that encrypts archived studies is, and
 	//moving it to a key server (another server's MariaDB) and back.  The page only queues requests
@@ -75,7 +75,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	if(!isset($_POST['token']) || !hash_equals($_SESSION['key_token'], (string)$_POST['token'])) {
 		$strError = 'The request expired.  Please try again.';
 	} elseif(!$bTable) {
-		$strError = 'The database has no key_request table yet: run primal_db upgrade (install.bash does).';
+		$strError = 'The database has no key_request table yet: run /opt/primal/bin/primal_setup.';
 	} elseif($bBusy) {
 		$strError = 'A request is still being done.  Wait for it to finish.';
 	} elseif(!in_array($strAction, array('check', 'away', 'back'), true)) {
@@ -143,7 +143,7 @@ echo '</table>';
 //Recent requests.
 echo '<H3>Requests</H3>';
 if(!$bTable) {
-	echo '<p>The database has no key_request table yet: run primal_db upgrade (install.bash does).</p>';
+	echo '<p>The database has no key_request table yet: run /opt/primal/bin/primal_setup.</p>';
 } elseif(empty($arrRequests)) {
 	echo '<p>None yet.</p>';
 } else {

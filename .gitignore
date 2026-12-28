@@ -1,5 +1,5 @@
 
-# DCMTK downloaded and built by install.bash
+# DCMTK downloaded and built by packaging/rpm/build_rpms.bash
 /dcmtk-*.tar.gz
 /dcmtk-*.tar.gz.part
 /dcmtk-*/

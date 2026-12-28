@@ -1,5 +1,5 @@
 -- License: AGPL 3.0 or later (see LICENSE)
--- Version 1.17.00
+-- Version 1.17.01
 -- 2026-12-28
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
@@ -519,7 +519,7 @@ create table hl7_msg (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	error varchar(256),
 	primary key (id),
 	INDEX status (status, rec_id));
--- No logins are created here.  install.bash (or, with the RPMs, the administrator) grants PRIMAL's
+-- No logins are created here.  primal_setup grants PRIMAL's
 -- login primal.* and mirth_primal.*, and Mirth Connect's 'mirth' login mirth_primal.* when it exists.
 
 DROP DATABASE IF EXISTS primpsg;

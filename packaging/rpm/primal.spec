@@ -1,4 +1,4 @@
-# Version 1.03.03
+# Version 1.04.00
 # 2026-12-28
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
@@ -101,6 +101,9 @@ install -D -m 0755 home/dicom/install/primal_db.bash %{buildroot}%{primal_root}/
 install -D -m 0755 packaging/rpm/primal_selinux %{buildroot}%{primal_root}/bin/primal_selinux
 # Sets a new server up (with the web setup page), or brings one up to date after an upgrade.
 install -D -m 0755 packaging/rpm/primal_setup %{buildroot}%{primal_root}/bin/primal_setup
+# What primal_setup runs on a server with a PRIMAL from before the packages.
+install -D -m 0755 install.bash %{buildroot}%{primal_root}/share/install.bash
+install -D -m 0755 migrate_layout.bash %{buildroot}%{primal_root}/share/migrate_layout.bash
 install -D -m 0644 packaging/rpm/README.rpm %{buildroot}%{primal_root}/share/README.rpm
 install -D -m 0644 packaging/rpm/prim_server.service %{buildroot}%{_unitdir}/prim_server.service
 install -D -m 0640 etc/primal/primal.db %{buildroot}%{_sysconfdir}/primal/primal.db
@@ -202,6 +205,8 @@ exit 0
 %{primal_root}/scripts/get_key_image.bash
 %{primal_root}/share/install.sql
 %{primal_root}/share/db
+%{primal_root}/share/install.bash
+%{primal_root}/share/migrate_layout.bash
 %{primal_root}/bin/primal_db
 %{primal_root}/bin/primal_selinux
 %{primal_root}/bin/primal_setup
@@ -235,6 +240,9 @@ exit 0
 %doc %{primal_root}/share/CHANGELOG.md
 
 %changelog
+* Mon Dec 28 2026 Will Yonker - %{primal_version}-1
+- primal_setup clears away and moves a PRIMAL from before the packages itself (install.bash, migrate_layout.bash).
+
 * Mon Dec 28 2026 Will Yonker - %{primal_version}-1
 - The license is now AGPL 3.0 or later.  primal-web requires php-mbstring.
 

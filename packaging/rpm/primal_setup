@@ -1,5 +1,5 @@
 #!/bin/bash
-# Version 1.00.01
+# Version 1.01.00
 # 2026-12-28
 # License: AGPL 3.0 or later (see LICENSE)
 # Sets PRIMAL up on this server after its packages are installed (dnf), or brings it up to date after an upgrade.
@@ -19,7 +19,9 @@
 #
 # PRIMAL_DBUSER and PRIMAL_DBPASS set prim_server's database login on a new server (default: primal, with a generated
 # password).  It opens no firewall ports and changes no system-wide settings: it says what is needed.
-# Packaged by primal-server as /opt/primal/bin/primal_setup; install.bash runs it too.
+# On a server with an older PRIMAL, from before the packages, it first clears the old services and scripts away
+# (share/install.bash), and moves the studies from /home/dicom to /var/opt/primal (share/migrate_layout.bash).
+# Packaged by primal-server as /opt/primal/bin/primal_setup.
 
 PATH=/usr/bin:/usr/sbin
 PRIMAL_ROOT=/opt/primal
@@ -158,12 +160,38 @@ fConfig() { mysql -N -B -e "SELECT conf_value FROM primal.config WHERE conf_name
 #Waiting for the setup page?  (Its code's row is there until "finish".)
 fPending() { [ -n "$(fConfig setup_code)" ]; }
 
+#An older PRIMAL, from before the packages.  fClearOld stops and removes its services and scripts, before the database
+#is upgraded.  fMoveOld moves its studies and the paths in the database, once the database, its login and the server's
+#name are ready.  Both do nothing on any other server.
+fClearOld()
+{
+	bash "$PRIMAL_ROOT/share/install.bash" --check || return 0
+	echo "This server has an older PRIMAL.  Clearing its services and scripts away"
+	bash "$PRIMAL_ROOT/share/install.bash" || fDie "The older PRIMAL could not be cleared away (see above).  Fix that, then run this again."
+}
+fMoveOld()
+{
+	local DIR NAME OLD=0
+	NAME=$(fServerName)
+	for DIR in inbound processing outbound sent hold error archive receive process send
+	do
+		[ -d "/home/dicom/$DIR" ] && [ ! -L "/home/dicom/$DIR" ] && OLD=1
+	done
+	[ ! -e /home/dicom/startup.bash ] || OLD=1
+	[ "$(mysql -N -B -e "SELECT COUNT(*) FROM primal.conf_rec WHERE conf_server = '$NAME' AND CONCAT_WS('|', '', rec_dir, proc_dir, out_dir, sent_dir, hold_dir, error_dir) LIKE '%|/home/dicom/%';")" == "0" ] || OLD=1
+	[ $OLD -eq 1 ] || return 0
+	echo "This server's studies are in /home/dicom.  Moving them to /var/opt/primal (on another disk this can take a while)"
+	bash "$PRIMAL_ROOT/share/migrate_layout.bash" --yes || fDie "The studies could not all be moved (see above).  PRIMAL isn't started.  Fix that, then run this again."
+}
+
 #The server's name, for a server set up without the page.  Several servers can share one database, so each needs its
 #own, and it must not change once the server is in use (prim_server refuses to start if it does).
 fAskServerName()
 {
 	local SUGGESTED NEWNAME="${PRIMAL_SERVERNAME:-}"
-	SUGGESTED=$(hostname -s 2>/dev/null)
+	#A server already in use keeps the name its studies have, if they all have the same one.
+	SUGGESTED=$(mysql -N -B -e "SELECT IF(COUNT(DISTINCT servername) = 1, MIN(servername), '') FROM primal.receive WHERE servername <> '';" 2>/dev/null)
+	fNameOK "$SUGGESTED" || SUGGESTED=$(hostname -s 2>/dev/null)
 	fNameOK "$SUGGESTED" || SUGGESTED=""
 	if [ -n "$NEWNAME" ]
 	then
@@ -441,6 +469,7 @@ fSetup()
 	systemctl start mariadb.service || fDie "MariaDB did not start: see systemctl status mariadb."
 	mysql -e "SELECT 1;" >/dev/null || fDie "Cannot log in to MariaDB (as root, or with /root/.my.cnf)."
 	[ -n "$(mysql -N -B -e "SHOW DATABASES LIKE 'primal';")" ] || NEW=1
+	fClearOld
 
 	echo "Creating or upgrading the databases (primal, mirth_primal, primpsg)"
 	#primal_db creates them on a new server.  On an existing one it compares their layout version (DBVER) with
@@ -468,6 +497,7 @@ fSetup()
 		fAskServerName
 	fi
 	fKeyStep
+	fMoveOld
 	fStartServer || fDie "Fix that, then run this again."
 	mysql -e "DELETE FROM primal.config WHERE conf_name IN ($SETUP_ROWS);"
 	if [ $FRESH -eq 1 ]
@@ -552,7 +582,7 @@ fFinish()
 }
 
 case "${1:-}" in
-	-h|--help|help) sed -n '5,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h|--help|help) sed -n '5,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 [ "$(id -u)" -eq 0 ] || fDie "Run this as root (sudo $PRIMAL_ROOT/bin/primal_setup)."
 [ -e "$PRIMAL_DB_FILE" ] || fDie "$PRIMAL_DB_FILE is missing: is primal-server installed?"

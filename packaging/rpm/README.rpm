@@ -1,5 +1,5 @@
 PRIMAL Reimagined (PRIMAL-RE) from RPM packages
-Version 1.01.03, 2026-12-28
+Version 1.02.00, 2026-12-28
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -33,16 +33,12 @@ Building the RPMs
      and the build.log files under out/<target>/repo.
   build_rpms.bash --local builds with rpmbuild on the machine itself instead (it needs the build
   requirements installed, and installs primal-dcmtk and -devel, with sudo unless run as root).
-  install.bash (in the top folder) does all of this on the server it runs on: it installs the build
-  requirements, asks for the DCMTK source (or first whether to keep an installed primal-dcmtk, or to
-  use the DCMTK an earlier run built, instead of compiling it), builds with --local, installs the
-  packages and runs primal_setup (New server, step 4).  The packages it builds stay in
-  packaging/rpm/out/local for other servers of the same release.
 
 New server
   1. Encrypt the disks (LUKS, or the virtual machine host's or storage's encryption): studies, the
      database and its backups hold patient information, and PRIMAL doesn't encrypt them itself.
-  2. Copy the three packages to the server and install them from that folder:
+  2. Download the three packages for the server's release (el9 or el10) from
+     https://github.com/wyonker/primalreimg/releases, and install them from that folder:
        dnf install ./primal-dcmtk-3*.x86_64.rpm ./primal-server-*.x86_64.rpm \
                    ./primal-web-*.noarch.rpm mariadb-server
   3. Start the web server, and let browsers reach it:
@@ -96,16 +92,17 @@ AD logins
   With SELinux enforcing, the web server also needs:  setsebool -P httpd_can_connect_ldap on
   When it doesn't work, PHP's error log says why.
 
-Server set up by install.bash
-  install.bash 25 and later install through these packages.  Before installing them by hand on a
-  server set up by install.bash 22-24 (which use the same folders), remove
-  /etc/systemd/system/prim_server.service (install.bash's copy, which would override the packaged one)
-  and run systemctl daemon-reload.  A server still using /home/dicom is moved with migrate_layout.bash
-  from the PRIMAL source.  Web users' receiver access is by receiver id (conf_rec): check each user's
-  receivers in Setup after the move.
+Server with a PRIMAL from before the packages
+  Install the packages as on a new server (steps 2 and 3), then run:
+       /opt/primal/bin/primal_setup
+  It stops and removes the old services and scripts (/opt/primal/share/install.bash), upgrades the database,
+  and moves the studies from /home/dicom to /var/opt/primal (/opt/primal/share/migrate_layout.bash; what it
+  did is in /var/log/primal/migrate_layout.log).  On another disk the studies are copied, checked and only then
+  removed, which can take a while.  Web users' receiver access is by receiver id (conf_rec): check each
+  user's receivers in Setup afterwards.
 
 Updates
-  Copy the new packages to the server and install them from that folder:
+  Download the new packages for the server's release and install them from that folder:
        dnf upgrade ./primal-*.rpm
        /opt/primal/bin/primal_setup
   primal_setup brings the databases up to date, checks the database logins and starts everything.  In

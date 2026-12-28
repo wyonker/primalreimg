@@ -1,14 +1,16 @@
 #!/bin/bash
-#Version 1.00.02
+#Version 1.01.00
 #2026-12-28
 # Author:  Will Yonker
 # License: AGPL 3.0 or later (see LICENSE)
 #
 # Moves a PRIMAL server's study data from /home/dicom (install.bash 21 and earlier) to /var/opt/primal,
-# and updates the paths stored in the database to match.  Run it once, after install.bash 22 or later.
+# and updates the paths stored in the database to match.  /opt/primal/bin/primal_setup runs it (with --yes) on
+# a server that needs it, after install.bash has cleared the old services away.  Packaged by primal-server in
+# /opt/primal/share.
 #
-#   ./migrate_layout.bash          show what would be done; change nothing
-#   ./migrate_layout.bash --yes    do it
+#   migrate_layout.bash          show what would be done; change nothing
+#   migrate_layout.bash --yes    do it
 #
 # What it does, for this server only (SERVERNAME in /etc/primal/primal.db, or the hostname):
 #   1. Stops prim_server.
@@ -147,12 +149,12 @@ then
 	do
 		if systemctl is-active --quiet "$SVC.service" 2>/dev/null
 		then
-			fDie "$SVC is still running.  Run install.bash first (it retires the old services)."
+			fDie "$SVC is still running.  Run /opt/primal/bin/primal_setup: it stops the old services first."
 		fi
 	done
 	if pgrep -f "$OLD_ROOT/scp.bash" >/dev/null
 	then
-		fDie "The old receiver scripts ($OLD_ROOT/scp.bash) are running.  Run install.bash first."
+		fDie "The old receiver scripts ($OLD_ROOT/scp.bash) are running.  Run /opt/primal/bin/primal_setup: it stops them first."
 	fi
 else
 	fLog "Would stop prim_server."
