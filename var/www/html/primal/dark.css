@@ -1,0 +1,30 @@
+/* PRIMAL: the dark theme (Options, Theme).  The same variables as at the top of default.css, which has everything else. */
+/* License: AGPL 3.0 or later (see LICENSE) */
+/* Version 1.00.00, 2026-12-28 */
+:root {
+	color-scheme: dark;
+	--page: #0b0b0b;
+	--text: #e8f5fc;
+	--title: #89cff0;
+	--link: #89cff0;
+	--head: #89cff0;
+	--head-text: #000000;
+	--row: #161a1d;
+	--row-alt: #1e262b;
+	--line: #2b3a43;
+	--gone: #4a4f52;
+	--gone-text: #e6e6e6;
+	--selected: #1f4e68;
+	--button: #89cff0;
+	--button-text: #000000;
+	--button-hover: #b5e1f7;
+	--panel: #26323a;
+	--edge: #6b7f8a;
+	--muted: #a9b4ba;
+	--error: #ff8f8f;
+	--warning: #ffb454;
+	--good: #74d284;
+	--error-back: #3a1515;
+	--warning-back: #3a2a10;
+	--mark: #6b5a00;
+}

@@ -1,0 +1,175 @@
+PRIMAL Reimagined (PRIMAL-RE) from RPM packages
+Version 1.01.03, 2026-12-28
+
+Packages
+  primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
+  primal-server  prim_server (/opt/primal/bin), script rules (/opt/primal/scripts), the prim_server
+                 service, /etc/primal, study folders in /var/opt/primal, logs in /var/log/primal.
+  primal-web     The web pages in /usr/share/primal/web (served at /primal by /etc/httpd/conf.d/primal.conf),
+                 their settings in /etc/primal/config.php, and the sudo rule that lets them start, stop
+                 and restart prim_server.  Before 5.07.00 the pages were in /var/www/html/primal; the
+                 upgrade carries config.php over to /etc/primal.
+
+Building the RPMs
+  Build on an AlmaLinux or RHEL 9/10 machine (one machine can build for both).  The packages are built
+  by mock, in a clean build root for each target, so the build machine needs none of PRIMAL's
+  build requirements.
+  1. Install mock and let your user run it (log out and back in afterwards for the group):
+       sudo dnf install epel-release
+       sudo dnf install mock createrepo_c
+       sudo usermod -a -G mock $USER
+  2. Clone the PRIMAL repository on that machine and, from its top folder, build for the release
+     your servers run (with no target, both are built):
+       packaging/rpm/build_rpms.bash almalinux-9-x86_64
+       packaging/rpm/build_rpms.bash almalinux-10-x86_64
+     The first build downloads DCMTK (internet access needed; or put dcmtk-3.7.1.tar.gz in the top
+     folder first) and compiles it, which takes a while.  Its SHA-256 is checked.
+  3. The packages are in packaging/rpm/out/<target>/:
+       primal-dcmtk-3.7.1-1.<dist>.x86_64.rpm         (primal-dcmtk-devel is only for building)
+       primal-server-<version>-1.<dist>.x86_64.rpm
+       primal-web-<version>-1.<dist>.noarch.rpm
+     The version is etc/primal/primal.version; raise it for each release you hand out, so dnf
+     sees the new packages as an update.  If a build fails, the error is in out/<target>/mock.log
+     and the build.log files under out/<target>/repo.
+  build_rpms.bash --local builds with rpmbuild on the machine itself instead (it needs the build
+  requirements installed, and installs primal-dcmtk and -devel, with sudo unless run as root).
+  install.bash (in the top folder) does all of this on the server it runs on: it installs the build
+  requirements, asks for the DCMTK source (or first whether to keep an installed primal-dcmtk, or to
+  use the DCMTK an earlier run built, instead of compiling it), builds with --local, installs the
+  packages and runs primal_setup (New server, step 4).  The packages it builds stay in
+  packaging/rpm/out/local for other servers of the same release.
+
+New server
+  1. Encrypt the disks (LUKS, or the virtual machine host's or storage's encryption): studies, the
+     database and its backups hold patient information, and PRIMAL doesn't encrypt them itself.
+  2. Copy the three packages to the server and install them from that folder:
+       dnf install ./primal-dcmtk-3*.x86_64.rpm ./primal-server-*.x86_64.rpm \
+                   ./primal-web-*.noarch.rpm mariadb-server
+  3. Start the web server, and let browsers reach it:
+       systemctl enable --now httpd php-fpm
+       firewall-cmd --permanent --add-service=https
+       firewall-cmd --reload
+  4. Open https://<server>/primal/ in a browser and follow the setup page.  It never runs anything as
+     root: it shows each command to run on the server.  The first one creates the databases and prints
+     the code the page asks for:
+       /opt/primal/bin/primal_setup
+     The page then asks for the server's name, the primal account's password and email address, whether
+     to make the encryption key, and the AD settings.  Its last command shows the answers, asks for a
+     yes, writes the settings and starts PRIMAL.  Until then nobody can log in.
+  5. Log in as primal and add receivers and destinations in Setup.  Then tick each receiver, under
+     Receiver Access on Edit User, for every user who may see its studies, primal too.  Folders default to
+     /var/opt/primal.  The packages open no firewall ports: open each receiver's DICOM port:
+       firewall-cmd --permanent --add-port=104/tcp
+       firewall-cmd --reload
+  Without the setup page:  /opt/primal/bin/primal_setup --no-web  asks for the server's name and the key
+  (or takes PRIMAL_SERVERNAME=<name> and PRIMAL_CREATE_KEY=yes or no).  Then log in as primal / primal,
+  which asks for a new password at once.  primal_setup --help lists the rest.
+
+  What primal_setup sets up
+  Two database logins, so the web pages can be locked out on their own
+  (ALTER USER 'primal_web'@'localhost' ACCOUNT LOCK) while prim_server carries on: primal, prim_server's,
+  in /etc/primal/primal.db, and primal_web, the pages', in /etc/primal/config.php, with SELECT, INSERT,
+  UPDATE and DELETE on the primal database only.  Their passwords are generated.  Don't use MariaDB's
+  root login in either file.  Run primal_setup again whenever one of them stops working.
+  With Mirth Connect, also grant its login the HL7 database:
+       mysql -e "GRANT ALL ON mirth_primal.* TO 'mirth'@'localhost';"
+  Several servers sharing one database: each needs its own SERVERNAME= in /etc/primal/primal.db.  Point
+  DBHOST at the shared database there, and $DBHost in config.php, by hand.
+  Web logins and user changes are logged in PHP's error log (/var/log/php-fpm/www-error.log), and with
+  everything users view and change in the audit log (Audit Log in the web interface).
+
+The web server's certificate
+  primal-web requires mod_ssl, and its pages send http on to https.  mod_ssl makes a self-signed
+  certificate, which browsers warn about.  To use your own, set SSLCertificateFile and
+  SSLCertificateKeyFile in /etc/httpd/conf.d/ssl.conf and run systemctl reload httpd.  When a proxy in
+  front of the server does the https, see PRIMAL_HTTPS_PROXY in /etc/httpd/conf.d/primal.conf.
+
+AD logins
+  They need php-ldap, and use LDAPS (port 636) with the certificate checked.  In /etc/primal/config.php:
+       $LDAPServer     the domain controller's name as in its certificate, such as "dc1.example.com"
+                       (several with spaces between them; empty: $LDAPDomain is used)
+       $LDAPCACert     the file with the CA certificate that signed it, if the server doesn't trust that CA
+                       already (put it where the web server can read it, such as /etc/pki/tls/certs)
+       $LDAPDomain, $LDAPBaseDN, $LDAPShortName   the domain, as before
+  To test the connection (add -CAfile <file> when $LDAPCACert is used); it must say "Verification: OK":
+       openssl s_client -connect dc1.example.com:636 -verify_hostname dc1.example.com -brief </dev/null
+  With SELinux enforcing, the web server also needs:  setsebool -P httpd_can_connect_ldap on
+  When it doesn't work, PHP's error log says why.
+
+Server set up by install.bash
+  install.bash 25 and later install through these packages.  Before installing them by hand on a
+  server set up by install.bash 22-24 (which use the same folders), remove
+  /etc/systemd/system/prim_server.service (install.bash's copy, which would override the packaged one)
+  and run systemctl daemon-reload.  A server still using /home/dicom is moved with migrate_layout.bash
+  from the PRIMAL source.  Web users' receiver access is by receiver id (conf_rec): check each user's
+  receivers in Setup after the move.
+
+Updates
+  Copy the new packages to the server and install them from that folder:
+       dnf upgrade ./primal-*.rpm
+       /opt/primal/bin/primal_setup
+  primal_setup brings the databases up to date, checks the database logins and starts everything.  In
+  detail:
+  This restarts prim_server.  primal.db, config.php, the sudo rule and DCMTK's .cfg files keep local
+  changes (a changed packaged version is saved next to them as .rpmnew).
+  Then bring the databases up to date (CHANGELOG.md in the PRIMAL source says which updates change
+  them; running it when nothing changed is harmless):
+       primal_db upgrade
+  It compares the database's layout version (DBVER) with the new packages'.  When they are the same
+  it does nothing.  Otherwise it stops prim_server (and Mirth Connect), backs up the three databases,
+  applies only the changes needed (ALTER TABLE, one step per DBVER, from /opt/primal/share/db) and
+  starts them again.  Add --no-backup to skip the backup.  If a step fails it stops there: fix the
+  cause and run it again, or put the backup back with primal_db restore.  The web pages show an
+  error page until the database is upgraded.  The same tool:
+       primal_db rebuild            reload the layout from install.sql and put every row back (for a
+                                    damaged layout, or a database too old to have a DBVER)
+       primal_db backup             back up the databases (prim_server keeps running)
+       primal_db list               list the backups
+       primal_db restore <folder>   put the databases back as they were in that backup
+  Backups are in /var/opt/primal/db_backup, readable by root only (they hold patient information),
+  and are never removed automatically.
+
+Encrypted files
+  Studies sent to an Archive destination are stored encrypted (unless its Encrypt on store? is No).
+  PRIMAL decrypts them itself when they are sent, viewed or edited.  For anything else, root has
+       /opt/primal/bin/prim_server -decrypt <file.enc | folder> [out file | out folder]
+  It reads the master key from wherever PRIMAL keeps it (this server's database, or the key server it
+  was moved to on Setup, Encryption Key), so nobody handles the key itself.
+
+Email
+  PRIMAL emails the primal account's address (which it must have: it is asked for at primal's login,
+  and can be changed on Setup User, Edit User).  It sends:
+       access requests       an AD user with no PRIMAL account asks for one (Setup User lists them)
+       disk                  PRIMAL stopped because a disk is full, and when it carries on
+       failed sends          a send gave up after its last retry (at most one email every 30 minutes);
+                             per destination: "Email when a send gives up" on it in Setup
+       key server            the master key's key server can't be reached, and when it can again
+       restart               prim_server started again after stopping unexpectedly
+  No patient information is put in these emails: studies are named by their PUID.
+  prim_server hands each email to the mail server's /usr/sbin/sendmail, which Postfix provides.
+  PRIMAL doesn't install or set up a mail server, since it serves the whole machine.  Until there is
+  one, the emails wait (up to a day) and Setup says so.  Most networks only take mail through their
+  own mail server, so Postfix usually needs a relay host.  As root:
+       dnf install postfix s-nail
+       postconf -e 'relayhost = [mail.example.org]:25'     (your mail server)
+       postconf -e 'inet_interfaces = loopback-only'
+       systemctl enable --now postfix
+       echo test | mail -s "PRIMAL mail test" primal-team@example.org
+  Postfix's log is journalctl -u postfix; PRIMAL logs each email it sends to /var/log/primal/primal.log.
+
+SELinux
+  PRIMAL runs with SELinux enforcing; install.bash no longer turns it off.  prim_server runs unconfined.
+  The web server is confined, so the packages run /opt/primal/bin/primal_selinux, which labels:
+       /var/opt/primal (or PRIMALDATA)   readable by the web pages (httpd_sys_content_t)
+       /var/log/primal                  the web server's log type (httpd_log_t)
+       /opt/primal/bin/prim_service_web   httpd_unconfined_script_exec_t: the one program the pages
+                                        run for prim_server's state, Start/Stop/Restart and top
+  A receiver whose folders are outside the data folder needs them labeled too, or its image preview,
+  header dump and tag editing fail.  As root:
+       /opt/primal/bin/primal_selinux /data/primal2
+  Turning SELinux on later (from disabled) needs a relabel: set SELINUX=enforcing (or permissive) in
+  /etc/selinux/config, touch /.autorelabel and reboot.  The rules above are already in place.
+
+Removing
+  dnf remove primal-web primal-server primal-dcmtk leaves the database, /etc/primal/primal.db changes,
+  study data and database backups in /var/opt/primal, and the logs.

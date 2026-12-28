@@ -1,0 +1,418 @@
+/* PRIMAL: how every page looks.
+   License: AGPL 3.0 or later (see LICENSE)
+   Version 1.01.00, 2026-12-28
+   Every color is a variable, set here for the light theme (baby blue and black) and in dark.css for the dark one.
+   The pages use these too, so a color is changed in these two places and nowhere else. */
+:root {
+	color-scheme: light;
+	--page: #bfe3f7;
+	--text: #000000;
+	--title: #000000;
+	--link: #000000;
+	--head: #000000;           /* table headings */
+	--head-text: #bfe3f7;
+	--row: #ffffff;
+	--row-alt: #eaf6fd;
+	--line: #bfe3f7;           /* between cells */
+	--gone: #c4c8cb;           /* studies of deleted receivers */
+	--gone-text: #000000;
+	--selected: #89cff0;       /* the open series and image */
+	--button: #000000;
+	--button-text: #bfe3f7;
+	--button-hover: #333333;
+	--panel: #d9dee1;          /* the boxes on Setup */
+	--edge: #6f7d85;           /* borders */
+	--muted: #46525a;
+	--error: #a80000;          /* text */
+	--warning: #7a3d00;
+	--good: #0b5f16;
+	--error-back: #fde8e8;     /* message boxes */
+	--warning-back: #fff4e5;
+	--mark: #ffff66;           /* found text */
+	--down: #c41e1e;           /* red cells, stopped receivers, full disks; white text on it */
+	--up: #0e801b;             /* running receivers; white text on it */
+	--bar-good: #2a8a2a;
+	--bar-warning: #e67b02;
+}
+
+#logout {
+	position: absolute;
+	text-align: right;
+	margin: 10px 10px 10px 10px;
+	right: 0px;
+	width: 100px;
+	top: 0px;
+	z-index: 1;
+}
+
+.error {
+	color: var(--error);
+	font-style: italic;
+}
+
+th a {
+	color: var(--head-text);
+	font-size: 12px;
+	text-decoration: none;
+}
+
+td a {
+	color: inherit;
+	font-size: 12px;
+	text-decoration: none;
+}
+
+a {
+	color: var(--link);
+}
+
+a:active {
+	color: var(--warning);
+}
+
+h1, h2, h3 {
+	color: var(--title);
+}
+
+td {
+	padding: 0px 4px 0px 4px;
+	border: var(--line) 1px solid;
+	vertical-align: middle;
+	white-space: nowrap;
+}
+
+/* Fix for table border left/right extra white*/
+
+th:first-child,
+td:first-child {
+	border-left: none;
+}
+th:last-child,
+td:last-child {
+	border-right: none;
+}
+
+th {
+	color: var(--head-text);
+	text-align: center;
+	font-size: 12px;
+	background-color: var(--head);
+	padding-left: 2px;
+	padding-right: 2px;
+	border-top: none;
+
+}
+
+tr {
+	text-align: center;
+	border-bottom: 1px solid var(--line);
+	font-size: 12px;
+	background: var(--row);
+	color: var(--text);
+}
+tr:nth-child(even) {
+	background: var(--row-alt);
+}
+/* The boxes and arrows on Setup are one drawing, not lines of a list. */
+.setupgrid tr {
+	background: var(--row);
+}
+/* A step that failed, or a study that is stuck. */
+td.bad, tr.gone td.bad {
+	background: var(--down);
+	color: #ffffff;
+}
+tr.selected {
+	background: var(--selected);
+}
+.err {
+	color: var(--error);
+}
+.warn {
+	color: var(--warning);
+}
+.good {
+	color: var(--good);
+}
+.dim {
+	color: var(--muted);
+}
+/* A message in a box. */
+.note {
+	color: var(--text);
+	padding: 6px;
+	margin: 6px 0;
+}
+.note.bad {
+	border: 2px solid var(--error);
+	background: var(--error-back);
+}
+.note.warn {
+	border: 2px solid var(--bar-warning);
+	background: var(--warning-back);
+}
+
+/*Studies and HL7 messages whose receiver has been deleted (fReceiverGone); red cells stay red*/
+tr.gone, table.gone tr {
+	background: var(--gone);
+	color: var(--gone-text);
+}
+
+/*Change tr based on hover, needs to find another solution for compatibility*/
+table {
+	padding: 0;
+	border-spacing: 0;
+	margin-left:auto;
+	margin-right:auto;
+	border: 0;
+	border-collapse: collapse;
+}
+
+body {
+	background-color: var(--page);
+	color: var(--text);
+	font-family: Verdana, "Helvetica", sans-serif;
+	font-size: 12px;
+}
+.recdw {
+    border-radius: 3px;
+    font-family: Arial;
+    color: #ffffff;
+    font-size: 15px;
+    background: var(--down);
+    padding: 10px 10px 10px 10px;
+    text-decoration: none;
+    text-align: center;
+    margin-right: 3px;
+    margin-bottom: 5px;
+    border: solid var(--edge) 1px;
+    display:inline-block;
+}
+.recup {
+    border-radius: 3px;
+    font-family: Arial;
+    color: #ffffff;
+    font-size: 15px;
+    background: var(--up);
+    padding: 10px 10px 10px 10px;
+    margin-right: 3px;
+    margin-bottom: 5px;
+    border: solid var(--edge) 1px;
+    text-decoration: none;
+    text-align: center;
+    display:inline-block;
+}
+
+.btn-group {
+	display: flex;
+	justify-content: center;
+}
+
+#rec {
+	width: 100px; 
+	height: 100px;
+	position: relative;
+	display: inline-block;
+	border-radius: 6px;
+	overflow: hidden;
+	background: var(--panel);
+	text-align: center;
+    border-radius: 10px 10px 10px 10px;
+}
+
+/* setup.php: the receiver and destination boxes fill their column, so they line up with the rule list. */
+#rec.fill {
+	width: 100%;
+	min-width: 100px;
+	box-sizing: border-box;
+}
+
+/* setup.php: the small down arrows between receivers, rules and destinations (the way studies go). */
+tr.flow td {
+	padding: 0;
+	height: auto;
+	line-height: 1;
+	font-size: 12px;
+	text-align: center;
+	color: var(--muted);
+}
+
+/* setup.php: a receiver's rule list.  At least as wide as the arrows and a 16-character name, wider for a
+   longer one (a name past about 32 characters ends in ..., with the whole name on hover), and as tall as
+   its rules.  Every box in the row is as tall as the tallest (the 1px cell height lets the box's 100%
+   height be the row's).  Everything in it is left-aligned, so the arrows line up from box to box. */
+td.rulescell {
+	height: 1px;
+	vertical-align: top;
+}
+.rules {
+	min-width: 18em;
+	min-height: 100px;
+	height: 100%;
+	padding: 2.5em 0.5em 0.5em 0.5em;
+	box-sizing: border-box;
+	background: var(--panel);
+	border-radius: 10px;
+	text-align: left;
+}
+.rules .rulelist {
+	margin: 0;
+}
+.rules .rule {
+	display: flex;
+	align-items: baseline;
+	gap: 0.2em;
+	white-space: nowrap;
+}
+.rules .rulename {
+	display: inline-block;
+	max-width: 32ch;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	vertical-align: bottom;
+}
+.rules .rulenote {
+	margin: 0 0 0.2em 3.6em;
+	font-size: smaller;
+}
+.rules .rulesfoot {
+	margin-top: 0.4em;
+}
+
+#proc {
+	width: 100px; 
+	height: 100px; 
+	left: 350px; 
+	position: absolute;
+	border-radius: 6px;
+	overflow: hidden;
+	background: var(--panel);
+	text-align: center;
+	border-radius: 10px 10px 10px 10px;
+}
+
+#out {
+	width: 100px; 
+	height: 100px; 
+	left: 600px; 
+	position: absolute;
+	border-radius: 6px;
+	overflow: hidden;
+	background: var(--panel); 
+	text-align: center;
+	border-radius: 10px 10px 10px 10px;
+}
+
+.modal {
+	display: none; /* Hidden by default */
+	position: fixed; /* Stay in place */
+	z-index: 1; /* Sit on top */
+	left: 50%;
+	top: 50%;
+	width: 250px;
+	height: 140px;
+	overflow: auto; /* Enable scroll if needed */
+	background-color: rgba(0,0,0,0.4); /* Black w/ opacity */
+  }
+  
+  /* Modal Content */
+  .modal-content {
+	background-color: var(--row);
+	color: var(--text);
+	margin: auto;
+	padding: 20px;
+	border: 1px solid var(--edge);
+	width: 80%;
+  }
+  
+/* The study list's toolbar (index.php): Search on the left, Setup on the right. */
+.toolbar {
+	display: flex;
+	justify-content: space-between;
+	align-items: flex-start;
+	gap: 1em;
+	margin-bottom: 0.6em;
+}
+
+/* setup.php: the receiver table, with beside it the round + (Add Receiver) and, under it, Defaults (or Back,
+   in the defaults view), level with the receiver boxes (100px tall, #rec). */
+div.setupgrid {
+	display: flex;
+	align-items: flex-start;
+}
+div.setupgrid > table {
+	margin: 0;
+}
+div.recadd {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 0.5em;
+	height: 100px;
+	margin: 2px 0 0 0.75em;
+}
+/* The round buttons beside the receivers on Setup: + adds a receiver, D opens the defaults. */
+a.button.round {
+	width: 40px;
+	height: 40px;
+	padding: 0;
+	border-radius: 50%;
+	font: bold 28px/38px Arial, sans-serif;
+	text-align: center;
+}
+a.button.round.letter {
+	font-size: 22px;
+}
+
+/* Buttons, and links that look like one. */
+button, input[type="submit"], input[type="reset"], a.button, span.button {
+	display: inline-block;
+	padding: 3px 9px;
+	border: 1px solid var(--button);
+	border-radius: 4px;
+	background-color: var(--button);
+	color: var(--button-text);
+	font: 13px Arial, sans-serif;
+	text-decoration: none;
+	white-space: nowrap;
+	cursor: pointer;
+}
+button:hover, input[type="submit"]:hover, input[type="reset"]:hover, a.button:hover {
+	background-color: var(--button-hover);
+}
+button:focus-visible, input[type="submit"]:focus-visible, input[type="reset"]:focus-visible, a.button:focus-visible {
+	outline: 2px solid var(--bar-warning);
+	outline-offset: 1px;
+}
+button:disabled, span.button.off {
+	background-color: transparent;
+	border-color: var(--edge);
+	color: var(--muted);
+	cursor: default;
+}
+
+/* First, Previous, Next, Last and what is shown (fPager in functions.php). */
+.pager {
+	margin: 0.6em 0;
+	text-align: center;
+}
+.pager > span:last-child {
+	margin-left: 0.8em;
+}
+
+/* The search pop-up on the study list. */
+dialog {
+	background: var(--row);
+	color: var(--text);
+	border: 1px solid var(--edge);
+	border-radius: 6px;
+	text-align: left;
+}
+dialog .line {
+	margin-top: 0.4em;
+	white-space: nowrap;
+}
+.toolbar .said {
+	margin-top: 0.3em;
+}
