@@ -8,10 +8,15 @@ Hardware Requirements:
 30GB hard disk (encrypted), plus room for the studies
 
 * Give the server its full name (hostnamectl set-hostname <name>)
-* Download the three PRIMAL packages for your release (el9 or el10) from
+* DCMTK: as of today, 12/29/2026, we recommend you download and install primal-dcmtk.  This is because the
+  version of DCMTK that is in the repo is older, doesn't have all the features and, more importantly, has
+  security vulnerabilities that the version we build (3.7.1) does not have.  However, PRIMAL will use
+  whatever DCMTK you make available to it.  Download it for your release (el9 or el10) from
      https://github.com/wyonker/primalreimg/releases
-* Install them with dnf, from the folder they are in, and start the web server:
-     sudo dnf install ./primal-*.rpm mariadb-server
+  and install it with dnf, from the folder it is in:
+     sudo dnf install ./primal-dcmtk-3*.rpm
+* Download primal-server and primal-web from the same page, install them, and start the web server:
+     sudo dnf install ./primal-server-*.rpm ./primal-web-*.rpm mariadb-server
      sudo systemctl enable --now httpd php-fpm
 * Open https://<server>/primal/ and follow the setup page.  It shows the commands to run.
 

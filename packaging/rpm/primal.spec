@@ -1,5 +1,5 @@
-# Version 1.04.00
-# 2026-12-28
+# Version 1.05.00
+# 2026-12-29
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
 
@@ -8,11 +8,7 @@
 # The web pages, served at /primal by an Alias in /etc/httpd/conf.d/primal.conf (before 5.07.00: /var/www/html/primal).
 %global primal_web %{_datadir}/primal/web
 %global primal_oldweb /var/www/html/primal
-%global dcmtk_version 3.7.1
 %global debug_package %{nil}
-# DCMTK's libraries are private to primal-dcmtk, which doesn't advertise them; prim_server requires
-# primal-dcmtk by version instead of the libraries by soname.
-%global __requires_exclude ^lib(dcm|of|ijg|i2d|cmr)[A-Za-z0-9_]*\\.so.*$
 %{!?primal_version:%{error:Build with build_rpms.bash, or pass --define "primal_version <version>"}}
 
 Name:           primal
@@ -24,7 +20,6 @@ URL:            https://github.com/wyonker/primalreimg
 Source0:        primal-%{version}.tar.gz
 
 BuildRequires:  gcc-c++
-BuildRequires:  primal-dcmtk-devel = %{dcmtk_version}
 BuildRequires:  mariadb-connector-c-devel
 BuildRequires:  pcre2-devel
 BuildRequires:  openssl-devel
@@ -35,7 +30,8 @@ PRIMAL Reimagined (PRIMAL-RE) receives DICOM studies, applies rules to them and 
 
 %package server
 Summary:        PRIMAL Reimagined server (prim_server)
-Requires:       primal-dcmtk%{?_isa} = %{dcmtk_version}
+# prim_server runs the DCMTK programs: primal-dcmtk, or another DCMTK in /usr/local/bin or /usr/bin.
+Recommends:     primal-dcmtk
 # get_key_image.bash and the database setup use the mysql client and curl.
 Requires:       mariadb
 Requires:       curl
@@ -81,15 +77,11 @@ and starting and stopping prim_server.
 
 %build
 cd home/source
-g++ %{optflags} -std=c++20 -pthread -DPRIMAL_WITH_MYSQL -I%{primal_root}/include $(mariadb_config --cflags) \
+g++ %{optflags} -std=c++20 -pthread -DPRIMAL_WITH_MYSQL $(mariadb_config --cflags) \
     -o prim_server prim_server.cpp file_crypto.cpp \
-    %{build_ldflags} -L%{primal_root}/lib64 -Wl,-rpath,%{primal_root}/lib64 \
-    -ldcmsr -ldcmdata -loflog -lofstd -loficonv $(mariadb_config --libs) -lssl -lcrypto -lrt -lpcre2-8
+    %{build_ldflags} $(mariadb_config --libs) -lssl -lcrypto -lrt -lpcre2-8
 
 %install
-# The programs find the private libraries through the RPATH /opt/primal/lib64; EL10's rpath check
-# calls any RPATH outside the system folders invalid (0x0002).
-export QA_RPATHS=$(( 0x0002 ))
 # Server
 install -D -m 0755 home/source/prim_server %{buildroot}%{primal_root}/bin/prim_server
 install -D -m 0755 home/source/get_key_image.bash %{buildroot}%{primal_root}/scripts/get_key_image.bash
@@ -200,6 +192,10 @@ exit 0
 
 %files server
 %license LICENSE
+# Also in primal-dcmtk, which is optional.
+%dir %{primal_root}
+%dir %{primal_root}/bin
+%dir %{primal_root}/share
 %dir %{primal_root}/scripts
 %{primal_root}/bin/prim_server
 %{primal_root}/scripts/get_key_image.bash
@@ -240,6 +236,9 @@ exit 0
 %doc %{primal_root}/share/CHANGELOG.md
 
 %changelog
+* Tue Dec 29 2026 Will Yonker - %{primal_version}-1
+- prim_server runs the installed DCMTK programs instead of being linked with DCMTK, so it is not tied to a DCMTK version.
+
 * Mon Dec 28 2026 Will Yonker - %{primal_version}-1
 - primal_setup clears away and moves a PRIMAL from before the packages itself (install.bash, migrate_layout.bash).
 

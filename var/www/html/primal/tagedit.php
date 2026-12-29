@@ -1,7 +1,7 @@
 <?php
 	//License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.02.03
-	//2026-12-28
+	//Version 1.02.04
+	//2026-12-29
 	//Editing a study's DICOM tags.  An edit never changes the study it is made on: the prim_server that
 	//holds the study copies it under a new PRIMAL ID (an edited copy, receive.edit_of) and changes the copy
 	//(fTagEditRequests).  Until that copy is sent, further edits change the same copy; once it has been
@@ -180,7 +180,7 @@ function fTagValueError($strVR, $strValue) {
 //present).  The meta header and sequences' contents aren't included.
 function fDumpElements($strFile) {
 	$arrOut = [];
-	exec(PRIMAL_BIN . '/dcmdump -q +L +U8 ' . escapeshellarg($strFile) . ' 2>/dev/null', $arrOut);
+	exec(PRIMAL_DCMTK_BIN . '/dcmdump -q +L +U8 ' . escapeshellarg($strFile) . ' 2>/dev/null', $arrOut);
 	$arrElements = [];
 	foreach($arrOut as $strLine) {
 		if(!preg_match('/^\(([0-9a-fA-F]{4}),([0-9a-fA-F]{4})\) ([A-Za-z]{2}) (.*?)\s+#\s*\d+,\s*\d+\s+(\S+)\s*$/', $strLine, $m)) {

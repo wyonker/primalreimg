@@ -1,7 +1,7 @@
 <?php
 	// License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.00.38
-	//2026-12-28
+	//Version 1.00.39
+	//2026-12-29
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
@@ -560,10 +560,19 @@ function fRefreshDelay($conn, $strLoginID) {
 	}
 	return (int)$varDelay;
 }
+//The folder of the DCMTK programs: the same places, in the same order, as prim_server looks.
+function fDcmtkBin() {
+	foreach(array('/opt/primal/bin', '/usr/local/bin', '/usr/bin') as $strDir) {
+		if(is_executable($strDir . '/dcmdump')) {
+			return $strDir;
+		}
+	}
+	return '/opt/primal/bin';
+}
 if(!defined('PRIMAL_ROOT')) {
 	define('PRIMAL_ROOT', '/opt/primal');
 	define('PRIMAL_BIN', PRIMAL_ROOT . '/bin');
-	define('PRIMAL_DCMTK_ETC', PRIMAL_ROOT . '/etc/dcmtk');
+	define('PRIMAL_DCMTK_BIN', fDcmtkBin());
 	define('PRIMAL_SCRIPTS', PRIMAL_ROOT . '/scripts');
 	define('PRIMAL_DATA', fPrimalConfValue('PRIMALDATA', '/var/opt/primal'));
 }

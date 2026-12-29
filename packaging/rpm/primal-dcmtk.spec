@@ -1,15 +1,14 @@
-# Version 1.00.01
-# 2026-12-03
+# Version 1.00.02
+# 2026-12-29
 # DCMTK for PRIMAL, in /opt/primal.  PRIMAL's own copy, so it never mixes with another DCMTK on the server:
-# its programs and prim_server find its libraries through their built-in run path (RPATH), and the
+# its programs find its libraries through their built-in run path (RPATH), and the
 # package doesn't offer its libraries to the rest of the system.
 # Upgrading DCMTK: change Version and the SHA-256 in build_rpms.bash together, after testing prim_server
-# against the new release.
+# with the new release.  PRIMAL itself doesn't need rebuilding: it only runs the programs.
 
 %global primal_root /opt/primal
 %global debug_package %{nil}
-# The libraries are private to PRIMAL: don't advertise them, and don't require them by soname
-# (primal-server requires this package instead).
+# The libraries are private to PRIMAL: don't advertise them, and don't require them by soname.
 %global __provides_exclude_from ^%{primal_root}/.*$
 %global __requires_exclude ^lib(dcm|of|ijg|i2d|cmr)[A-Za-z0-9_]*\\.so.*$
 
@@ -32,15 +31,15 @@ BuildRequires:  zlib-devel
 
 %description
 OFFIS DCMTK %{version}, installed in %{primal_root} for PRIMAL: the DICOM programs PRIMAL runs
-(storescp, storescu, dcmsend, dcmdump, dcmodify, img2dcm and the rest) and the libraries prim_server
-is linked with.  It doesn't conflict with a DCMTK package from the operating system.
+(storescp, storescu, dcmsend, dcmdump, dcmodify, img2dcm and the rest).  PRIMAL only runs the programs, so it isn't
+tied to this version.  It doesn't conflict with a DCMTK package from the operating system.
 
 %package devel
 Summary:        Headers and link libraries for building against PRIMAL's DCMTK
 Requires:       %{name}%{?_isa} = %{version}-%{release}
 
 %description devel
-Headers, link libraries, CMake and pkg-config files for building programs (such as prim_server)
+Headers, link libraries, CMake and pkg-config files for building programs
 against the DCMTK in %{primal_root}.
 
 %prep

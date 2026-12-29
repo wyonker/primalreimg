@@ -1,7 +1,7 @@
 <?php
 	//License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.05.05
-	//2026-12-28
+	//Version 1.05.06
+	//2026-12-29
 	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
 	//package files, and resending it to a destination.  Everything comes from the database; the old
 	///etc/primal/primal.conf is not used.  A resend is a send row with complete = 6, which the prim_server
@@ -620,7 +620,7 @@ if(!$bHaveFiles || !$bThisServer) {
 			$strPanel .= "<br>The file " . fH($strFile) . " is missing.";
 		} elseif($strDump != "") {
 			$arrOut = [];
-			exec(PRIMAL_BIN . "/dcmdump " . escapeshellarg($strFile) . " 2>&1", $arrOut, $intRet);
+			exec(PRIMAL_DCMTK_BIN . "/dcmdump " . escapeshellarg($strFile) . " 2>&1", $arrOut, $intRet);
 			$strPanel .= '<pre>' . fH(implode("\n", $arrOut)) . '</pre><a href="' . $strBase . '&e=' . urlencode($strOpen) . '">Back</a>'
 				. ((int)($_SESSION['login_sec_level'] ?? 0) >= 240 ? '  <a class="button" href="tagedit.php?p=' . urlencode($strPUID) . '&s=' . urlencode($strSOP) . '">Edit tags</a>' : '')
 				. '<br><br>';
@@ -628,7 +628,9 @@ if(!$bHaveFiles || !$bThisServer) {
 			//Converted to a temporary JPEG, sent inline and deleted: no copies of patient images are left behind.
 			$strJpg = tempnam(sys_get_temp_dir(), 'primal');
 			$arrOut = [];
-			exec(PRIMAL_BIN . "/dcmj2pnm +oj " . escapeshellarg($strFile) . " " . escapeshellarg($strJpg) . " 2>&1", $arrOut, $intRet);
+			//dcm2img is the newer name of dcmj2pnm.
+			$strToJpeg = PRIMAL_DCMTK_BIN . (is_executable(PRIMAL_DCMTK_BIN . "/dcmj2pnm") ? "/dcmj2pnm" : "/dcm2img");
+			exec($strToJpeg . " +oj " . escapeshellarg($strFile) . " " . escapeshellarg($strJpg) . " 2>&1", $arrOut, $intRet);
 			$strData = ($intRet == 0) ? @file_get_contents($strJpg) : false;
 			@unlink($strJpg);
 			if($strData !== false && $strData != "") {

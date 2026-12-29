@@ -1,7 +1,7 @@
 <?php
 	//License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.01.08
-	//2026-12-28
+	//Version 1.01.09
+	//2026-12-29
     //Rule test (setup.php's "test" link: setup_test.php?action=Rule&rec=<receiver>&rule=<rule>).  Shows the
     //rule's type, tag, operator, condition and action value, which can be changed here to try them out.
     //Nothing here is saved: the rule is changed only on setup.php.  The test is run by prim_server -testrule,
@@ -74,7 +74,7 @@ if($result && ($row = mysqli_fetch_assoc($result))) {
     $dir = (string)$row['sent_dir'];
 }
 
-$strDcmdump = is_executable(PRIMAL_BIN . '/dcmdump') ? PRIMAL_BIN . '/dcmdump' : 'dcmdump';
+$strDcmdump = PRIMAL_DCMTK_BIN . '/dcmdump';
 
 //The first .dcm file of a study in sent_dir, or '' if there is none.
 function fFirstDcm($dir, $strPUID) {

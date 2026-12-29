@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 2.00.02
-#2026-12-28
+#Version 2.00.03
+#2026-12-29
 # Author:  Will Yonker
 # License: AGPL 3.0 or later (see LICENSE)
 #
@@ -30,7 +30,13 @@ umask 077
 
 CONF=${PRIMAL_KEYIMAGE_CONF:-/etc/primal/keyimage.conf}
 DBCONF=${PRIMAL_DB_CONF:-/etc/primal/primal.db}
-DCMTK_BIN=${PRIMAL_DCMTK_BIN:-/opt/primal/bin}
+# The DCMTK programs: the same places, in the same order, as prim_server looks.
+DCMTK_BIN=${PRIMAL_DCMTK_BIN:-}
+for DIR in /opt/primal/bin /usr/local/bin /usr/bin
+do
+	[ -n "$DCMTK_BIN" ] || [ ! -x "$DIR/dcmdump" ] || DCMTK_BIN=$DIR
+done
+DCMTK_BIN=${DCMTK_BIN:-/opt/primal/bin}
 GSPS_CLASS="1.2.840.10008.5.1.4.1.1.11.1"
 
 STUDYDIR=${1:-}

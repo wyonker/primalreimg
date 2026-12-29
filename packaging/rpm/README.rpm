@@ -1,8 +1,11 @@
 PRIMAL Reimagined (PRIMAL-RE) from RPM packages
-Version 1.02.00, 2026-12-28
+Version 1.03.00, 2026-12-29
 
 Packages
-  primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
+  primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  The DICOM programs
+                 PRIMAL runs.  PRIMAL isn't tied to this version (the one it is tested with): it uses the first
+                 complete DCMTK of /opt/primal/bin, /usr/local/bin and /usr/bin (primal.log says which), so a
+                 server with its own DCMTK can do without this package.
   primal-server  prim_server (/opt/primal/bin), script rules (/opt/primal/scripts), the prim_server
                  service, /etc/primal, study folders in /var/opt/primal, logs in /var/log/primal.
   primal-web     The web pages in /usr/share/primal/web (served at /primal by /etc/httpd/conf.d/primal.conf),
@@ -25,34 +28,41 @@ Building the RPMs
      The first build downloads DCMTK (internet access needed; or put dcmtk-3.7.1.tar.gz in the top
      folder first) and compiles it, which takes a while.  Its SHA-256 is checked.
   3. The packages are in packaging/rpm/out/<target>/:
-       primal-dcmtk-3.7.1-1.<dist>.x86_64.rpm         (primal-dcmtk-devel is only for building)
+       primal-dcmtk-3.7.1-1.<dist>.x86_64.rpm         (primal-dcmtk-devel isn't needed)
        primal-server-<version>-1.<dist>.x86_64.rpm
        primal-web-<version>-1.<dist>.noarch.rpm
      The version is etc/primal/primal.version; raise it for each release you hand out, so dnf
      sees the new packages as an update.  If a build fails, the error is in out/<target>/mock.log
      and the build.log files under out/<target>/repo.
+  --no-dcmtk builds only primal-server and primal-web (building them doesn't need DCMTK), and keeps the
+  primal-dcmtk packages already in out/<target>.
   build_rpms.bash --local builds with rpmbuild on the machine itself instead (it needs the build
-  requirements installed, and installs primal-dcmtk and -devel, with sudo unless run as root).
+  requirements installed).
 
 New server
   1. Encrypt the disks (LUKS, or the virtual machine host's or storage's encryption): studies, the
      database and its backups hold patient information, and PRIMAL doesn't encrypt them itself.
-  2. Download the three packages for the server's release (el9 or el10) from
-     https://github.com/wyonker/primalreimg/releases, and install them from that folder:
-       dnf install ./primal-dcmtk-3*.x86_64.rpm ./primal-server-*.x86_64.rpm \
-                   ./primal-web-*.noarch.rpm mariadb-server
-  3. Start the web server, and let browsers reach it:
+  2. DCMTK.  As of today, 12/29/2026, we recommend you download and install primal-dcmtk.  This is because
+     the version of DCMTK that is in the repo (EPEL) is older, doesn't have all the features and, more
+     importantly, has security vulnerabilities that the version we build (3.7.1) does not have.  However,
+     PRIMAL will use whatever DCMTK you make available to it; it prefers primal-dcmtk when that is
+     installed.  Download it for the server's release (el9 or el10) from
+     https://github.com/wyonker/primalreimg/releases, and install it from that folder:
+       dnf install ./primal-dcmtk-3*.x86_64.rpm
+  3. Download primal-server and primal-web from the same page, and install them:
+       dnf install ./primal-server-*.x86_64.rpm ./primal-web-*.noarch.rpm mariadb-server
+  4. Start the web server, and let browsers reach it:
        systemctl enable --now httpd php-fpm
        firewall-cmd --permanent --add-service=https
        firewall-cmd --reload
-  4. Open https://<server>/primal/ in a browser and follow the setup page.  It never runs anything as
+  5. Open https://<server>/primal/ in a browser and follow the setup page.  It never runs anything as
      root: it shows each command to run on the server.  The first one creates the databases and prints
      the code the page asks for:
        /opt/primal/bin/primal_setup
      The page then asks for the server's name, the primal account's password and email address, whether
      to make the encryption key, and the AD settings.  Its last command shows the answers, asks for a
      yes, writes the settings and starts PRIMAL.  Until then nobody can log in.
-  5. Log in as primal and add receivers and destinations in Setup.  Then tick each receiver, under
+  6. Log in as primal and add receivers and destinations in Setup.  Then tick each receiver, under
      Receiver Access on Edit User, for every user who may see its studies, primal too.  Folders default to
      /var/opt/primal.  The packages open no firewall ports: open each receiver's DICOM port:
        firewall-cmd --permanent --add-port=104/tcp

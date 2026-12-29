@@ -38,10 +38,6 @@ With a large chunck of stuff now being in the DB, let work needs to be done here
 #include <chrono>
 #include <functional>
 #include <random>
-// DCMTK's dcmdata library: prim_server reads DICOM files directly (no dcmdump).
-#include "dcmtk/config/osconfig.h"
-#include "dcmtk/dcmdata/dctk.h"
-#include "dcmtk/dcmsr/dsrdoc.h"
 //#include <mysql/my_global.h>
 #include <mysql/mysql.h>
 #include <thread>
@@ -91,8 +87,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.18.00";
-const std::string strVersionDate = "2026-12-28";
+const std::string strVersionNum = "4.19.00";
+const std::string strVersionDate = "2026-12-29";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -260,19 +256,18 @@ std::string exec(const char* cmd) {
 }
 
 //Where PRIMAL is installed (the primal-server and primal-dcmtk packages, or install.bash): prim_server
-//and the DCMTK programs in <root>/bin, script rules in <root>/scripts.  DCMTK's "make install" puts its
-//.cfg files in a folder named for the version (<root>/etc/dcmtk-3.7.1); install.bash points the
-//<root>/etc/dcmtk symlink at it.  Study data is not here: each receiver's folders are in conf_rec
-//(by default under /var/opt/primal).
+//under <root>, script rules in <root>/scripts.  Study data is not here: each receiver's folders are in
+//conf_rec (by default under /var/opt/primal).
 #ifndef PRIM_ROOT
 #define PRIM_ROOT "/opt/primal"
 #endif
-#ifndef PRIM_DCMTK_BIN
-#define PRIM_DCMTK_BIN PRIM_ROOT "/bin"
-#endif
-#ifndef PRIM_DCMTK_ETC
-#define PRIM_DCMTK_ETC PRIM_ROOT "/etc/dcmtk"
-#endif
+
+//The DCMTK on this machine, found by fFindDcmtk when prim_server starts.  prim_server isn't built with DCMTK:
+//everything it does with DICOM files it does by running DCMTK's programs.
+static std::string g_strDcmtkBin;       //The folder of its programs, e.g. /opt/primal/bin.
+static std::string g_strDcmtkVersion;   //e.g. 3.7.1.
+static std::string g_strDcmtkDict;      //Its data dictionary files, separated by : (as in DCMDICTPATH).
+static std::string g_strStorescpCfg;    //Its storescp.cfg, or "" if it has none.
 
 int fRunCommand(const std::vector<std::string>& vecArgs, std::string& strOutput, int intTimeoutSeconds = 0,
                 const std::string& strWorkDir = "", const std::vector<std::string>& vecEnv = {});
@@ -409,6 +404,76 @@ static std::string fFirstLine(const std::string& strText) {
         }
     }
     return "(no output)";
+}
+
+//The files matching a pattern (* and ?), sorted.
+static std::vector<std::string> fGlob(const std::string& strPattern) {
+    std::vector<std::string> vecFound;
+    glob_t globbed;
+    if(glob(strPattern.c_str(), 0, nullptr, &globbed) == 0) {
+        for(std::size_t i = 0; i < globbed.gl_pathc; i++) {
+            vecFound.push_back(globbed.gl_pathv[i]);
+        }
+    }
+    globfree(&globbed);
+    return vecFound;
+}
+
+//Find the DCMTK to use: the first of <root>/bin (the primal-dcmtk package), /usr/local/bin and /usr/bin that
+//has every program prim_server runs.  Its version and dictionary files are what dcmdump itself reports.
+//Returns false, with the reason, if there is none.
+static bool fFindDcmtk(std::string& strWhy) {
+    static const std::vector<std::string> vecPrograms = { "dcmdump", "dcmodify", "dcmconv", "dcmsend", "storescp", "dsr2xml", "dump2dcm" };
+    strWhy.clear();
+    for(const std::string& strDir : { std::string(PRIM_ROOT "/bin"), std::string("/usr/local/bin"), std::string("/usr/bin") }) {
+        std::string strMissing;
+        for(const std::string& strProgram : vecPrograms) {
+            if(access((strDir + "/" + strProgram).c_str(), X_OK) != 0) {
+                strMissing += (strMissing.empty() ? "" : ", ") + strProgram;
+            }
+        }
+        if(!strMissing.empty()) {
+            strWhy += (strWhy.empty() ? "" : "; ") + strDir + " doesn't have " + strMissing;
+            continue;
+        }
+        g_strDcmtkBin = strDir;
+        break;
+    }
+    if(g_strDcmtkBin.empty()) {
+        return false;
+    }
+    //With -d, dcmdump says which version it is and which dictionary files it loads (the file named isn't there).
+    std::string strOutput, strLine;
+    fRunCommand({ g_strDcmtkBin + "/dcmdump", "-d", "/dev/null/none" }, strOutput);
+    std::istringstream iss(strOutput);
+    while(std::getline(iss, strLine)) {
+        const std::size_t posVersion = strLine.find("$dcmtk: dcmdump v");
+        if(posVersion != std::string::npos) {
+            const std::size_t posStart = posVersion + 17;
+            g_strDcmtkVersion = strLine.substr(posStart, strLine.find(' ', posStart) - posStart);
+        }
+        const std::size_t posFile = strLine.find("Loading file: ");
+        if(posFile != std::string::npos) {
+            std::string strFile = strLine.substr(posFile + 14);
+            trim(strFile);
+            g_strDcmtkDict += (g_strDcmtkDict.empty() ? "" : ":") + strFile;
+        }
+    }
+    //storescp.cfg: in the etc or share folder beside its bin folder (or /etc for /usr/bin).  The folder is
+    //usually named for the version; with more than one, the one of this version.
+    const std::string strPrefix = fs::path(g_strDcmtkBin).parent_path().string();
+    for(const std::string& strPattern : { strPrefix + "/etc/dcmtk/storescp.cfg", strPrefix + "/etc/dcmtk*/storescp.cfg", std::string("/etc/dcmtk*/storescp.cfg"),
+                                          strPrefix + "/share/dcmtk*/storescp.cfg" }) {
+        for(const std::string& strFile : fGlob(strPattern)) {
+            if(g_strStorescpCfg.empty() || (!g_strDcmtkVersion.empty() && strFile.find("dcmtk-" + g_strDcmtkVersion + "/") != std::string::npos)) {
+                g_strStorescpCfg = strFile;
+            }
+        }
+        if(!g_strStorescpCfg.empty()) {
+            break;
+        }
+    }
+    return true;
 }
 
 std::size_t fWriteLog(std::string strLogMessage, std::string strLogFile) {
@@ -1355,8 +1420,8 @@ int fStartReceivers() {
                     //storescp only writes the files, into <rec_dir>/<PUID>/ (-ss names each study folder
                     //<rec_id>_<YYYYMMDD>_<HHMMSSmmm>).  prim_server finds and records them itself
                     //(fIndexReceivers), so there is no per-file hook.  "echo $!" returns storescp's PID.
-                    strCMD = std::string(PRIM_DCMTK_BIN) + "/storescp --fork +cl " + strRecCompLevel + " -aet " + strAET + " -tos " + strTO + " -ll " + strLL + " -od " + strDir;
-                    strCMD += " -ss " + strRecID + " -xf " + PRIM_DCMTK_ETC + "/storescp.cfg Default -fe \".dcm\" " + strPort + " >> " + strLog + " 2>&1 & echo $!";
+                    strCMD = g_strDcmtkBin + "/storescp --fork +cl " + strRecCompLevel + " -aet " + strAET + " -tos " + strTO + " -ll " + strLL + " -od " + strDir;
+                    strCMD += " -ss " + strRecID + (g_strStorescpCfg.empty() ? std::string(" +xa") : " -xf " + g_strStorescpCfg + " Default") + " -fe \".dcm\" " + strPort + " >> " + strLog + " 2>&1 & echo $!";
                     Listener listener;
                     listener.strRecID = strRecID;
                     listener.strCmd = strCMD;
@@ -1873,7 +1938,691 @@ static std::string fRowStr(MYSQL_ROW row, int intCol) {
     return (row && row[intCol]) ? std::string(row[intCol]) : std::string();
 }
 
-bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey);
+//---------------------------------------------------------------------------------------------------
+//DICOM files, through DCMTK's programs.  dcmdump reads them (fReadDcmFiles) and dcmodify changes them
+//(fDcmModify).  Both take many files at once, so they are always given as many of a study's files as need the
+//same thing: starting a program costs far more than the work it does on one file.
+//---------------------------------------------------------------------------------------------------
+
+//A tag, (gggg,eeee).
+struct TagKey {
+    uint16_t intGroup = 0xFFFF, intElement = 0xFFFF;
+    constexpr TagKey() = default;
+    constexpr TagKey(uint16_t intG, uint16_t intE) : intGroup(intG), intElement(intE) {}
+    auto operator<=>(const TagKey&) const = default;
+    bool isPrivate() const { return (intGroup & 1) != 0; }
+    //"(gggg,eeee)", as DCMTK's programs write it and take it.
+    std::string toString() const {
+        char buffer[16];
+        snprintf(buffer, sizeof(buffer), "(%04x,%04x)", intGroup, intElement);
+        return buffer;
+    }
+};
+
+static constexpr TagKey TAG_SpecificCharacterSet(0x0008, 0x0005);
+static constexpr TagKey TAG_ImageType(0x0008, 0x0008);
+static constexpr TagKey TAG_SOPClassUID(0x0008, 0x0016);
+static constexpr TagKey TAG_SOPInstanceUID(0x0008, 0x0018);
+static constexpr TagKey TAG_StudyDate(0x0008, 0x0020);
+static constexpr TagKey TAG_SeriesDate(0x0008, 0x0021);
+static constexpr TagKey TAG_ContentDate(0x0008, 0x0023);
+static constexpr TagKey TAG_StudyTime(0x0008, 0x0030);
+static constexpr TagKey TAG_SeriesTime(0x0008, 0x0031);
+static constexpr TagKey TAG_ContentTime(0x0008, 0x0033);
+static constexpr TagKey TAG_AccessionNumber(0x0008, 0x0050);
+static constexpr TagKey TAG_Modality(0x0008, 0x0060);
+static constexpr TagKey TAG_ConversionType(0x0008, 0x0064);
+static constexpr TagKey TAG_Manufacturer(0x0008, 0x0070);
+static constexpr TagKey TAG_InstitutionName(0x0008, 0x0080);
+static constexpr TagKey TAG_ReferringPhysicianName(0x0008, 0x0090);
+static constexpr TagKey TAG_CodeValue(0x0008, 0x0100);
+static constexpr TagKey TAG_CodingSchemeDesignator(0x0008, 0x0102);
+static constexpr TagKey TAG_CodeMeaning(0x0008, 0x0104);
+static constexpr TagKey TAG_StudyDescription(0x0008, 0x1030);
+static constexpr TagKey TAG_SeriesDescription(0x0008, 0x103E);
+static constexpr TagKey TAG_ManufacturerModelName(0x0008, 0x1090);
+static constexpr TagKey TAG_DerivationDescription(0x0008, 0x2111);
+static constexpr TagKey TAG_PatientName(0x0010, 0x0010);
+static constexpr TagKey TAG_PatientID(0x0010, 0x0020);
+static constexpr TagKey TAG_IssuerOfPatientID(0x0010, 0x0021);
+static constexpr TagKey TAG_PatientBirthDate(0x0010, 0x0030);
+static constexpr TagKey TAG_PatientSex(0x0010, 0x0040);
+static constexpr TagKey TAG_PatientIdentityRemoved(0x0012, 0x0062);
+static constexpr TagKey TAG_DeidentificationMethod(0x0012, 0x0063);
+static constexpr TagKey TAG_DeidentificationMethodCodeSequence(0x0012, 0x0064);
+static constexpr TagKey TAG_DateOfSecondaryCapture(0x0018, 0x1012);
+static constexpr TagKey TAG_TimeOfSecondaryCapture(0x0018, 0x1014);
+static constexpr TagKey TAG_SecondaryCaptureDeviceManufacturer(0x0018, 0x1016);
+static constexpr TagKey TAG_SecondaryCaptureDeviceSoftwareVersions(0x0018, 0x1019);
+static constexpr TagKey TAG_StudyInstanceUID(0x0020, 0x000D);
+static constexpr TagKey TAG_SeriesInstanceUID(0x0020, 0x000E);
+static constexpr TagKey TAG_StudyID(0x0020, 0x0010);
+static constexpr TagKey TAG_SeriesNumber(0x0020, 0x0011);
+static constexpr TagKey TAG_InstanceNumber(0x0020, 0x0013);
+static constexpr TagKey TAG_PatientOrientation(0x0020, 0x0020);
+static constexpr TagKey TAG_BurnedInAnnotation(0x0028, 0x0301);
+static constexpr TagKey TAG_LongitudinalTemporalInformationModified(0x0028, 0x0303);
+static constexpr TagKey TAG_WindowCenter(0x0028, 0x1050);
+static constexpr TagKey TAG_WindowWidth(0x0028, 0x1051);
+static constexpr TagKey TAG_CompletionFlag(0x0040, 0xA491);
+static constexpr TagKey TAG_VerificationFlag(0x0040, 0xA493);
+static constexpr TagKey TAG_PixelData(0x7FE0, 0x0010);
+static constexpr TagKey TAG_TransferSyntaxUID(0x0002, 0x0010);
+static constexpr TagKey TAG_SourceApplicationEntityTitle(0x0002, 0x0016);
+
+//A VR as a number made of its two letters, so it can be used in a switch.
+typedef int VRCode;
+static constexpr VRCode fVRCode(char chFirst, char chSecond) {
+    return (static_cast<unsigned char>(chFirst) << 8) | static_cast<unsigned char>(chSecond);
+}
+static constexpr VRCode VR_UNKNOWN = 0;
+static constexpr VRCode VR_AE = fVRCode('A', 'E');
+static constexpr VRCode VR_AS = fVRCode('A', 'S');
+static constexpr VRCode VR_AT = fVRCode('A', 'T');
+static constexpr VRCode VR_CS = fVRCode('C', 'S');
+static constexpr VRCode VR_DA = fVRCode('D', 'A');
+static constexpr VRCode VR_DS = fVRCode('D', 'S');
+static constexpr VRCode VR_DT = fVRCode('D', 'T');
+static constexpr VRCode VR_FD = fVRCode('F', 'D');
+static constexpr VRCode VR_FL = fVRCode('F', 'L');
+static constexpr VRCode VR_IS = fVRCode('I', 'S');
+static constexpr VRCode VR_LO = fVRCode('L', 'O');
+static constexpr VRCode VR_LT = fVRCode('L', 'T');
+static constexpr VRCode VR_OB = fVRCode('O', 'B');
+static constexpr VRCode VR_OD = fVRCode('O', 'D');
+static constexpr VRCode VR_OF = fVRCode('O', 'F');
+static constexpr VRCode VR_OL = fVRCode('O', 'L');
+static constexpr VRCode VR_OV = fVRCode('O', 'V');
+static constexpr VRCode VR_OW = fVRCode('O', 'W');
+static constexpr VRCode VR_PN = fVRCode('P', 'N');
+static constexpr VRCode VR_SH = fVRCode('S', 'H');
+static constexpr VRCode VR_SL = fVRCode('S', 'L');
+static constexpr VRCode VR_SQ = fVRCode('S', 'Q');
+static constexpr VRCode VR_SS = fVRCode('S', 'S');
+static constexpr VRCode VR_ST = fVRCode('S', 'T');
+static constexpr VRCode VR_SV = fVRCode('S', 'V');
+static constexpr VRCode VR_TM = fVRCode('T', 'M');
+static constexpr VRCode VR_UC = fVRCode('U', 'C');
+static constexpr VRCode VR_UI = fVRCode('U', 'I');
+static constexpr VRCode VR_UL = fVRCode('U', 'L');
+static constexpr VRCode VR_UN = fVRCode('U', 'N');
+static constexpr VRCode VR_UR = fVRCode('U', 'R');
+static constexpr VRCode VR_US = fVRCode('U', 'S');
+static constexpr VRCode VR_UT = fVRCode('U', 'T');
+static constexpr VRCode VR_UV = fVRCode('U', 'V');
+
+static std::string fVRName(VRCode vr) {
+    return vr == VR_UNKNOWN ? "??" : std::string{ static_cast<char>(vr >> 8), static_cast<char>(vr & 0xFF) };
+}
+
+//Is it one of DICOM's VRs (PS3.5 6.2)?
+static bool fIsVR(VRCode vr) {
+    static const std::set<VRCode> setVRs = { VR_AE, VR_AS, VR_AT, VR_CS, VR_DA, VR_DS, VR_DT, VR_FD, VR_FL, VR_IS, VR_LO, VR_LT, VR_OB, VR_OD, VR_OF,
+        VR_OL, VR_OV, VR_OW, VR_PN, VR_SH, VR_SL, VR_SQ, VR_SS, VR_ST, VR_SV, VR_TM, VR_UC, VR_UI, VR_UL, VR_UN, VR_UR, VR_US, VR_UT, VR_UV };
+    return setVRs.count(vr) > 0;
+}
+
+//The VRs whose values are bytes, not text or numbers that can be long lists.
+static bool fIsOtherVR(VRCode vr) {
+    return vr == VR_OB || vr == VR_OW || vr == VR_OD || vr == VR_OF || vr == VR_OL || vr == VR_OV || vr == VR_UN;
+}
+
+//One element, as dcmdump gives it.
+struct DcmElem {
+    TagKey key;
+    VRCode vr = VR_UNKNOWN;
+    bool bPixels = false;                       //Compressed pixel data.
+    bool bNotLoaded = false;                    //A long value dcmdump left out (fReadDcmFiles gets those that matter).
+    std::string strValue;                       //Values separated by \; numbers in decimal, OB, OW and UN in hex.
+    std::vector<std::vector<DcmElem>> vecItems; //A sequence's items.
+};
+
+//One file.
+struct DcmDoc {
+    bool bOK = false;
+    bool bUtf8 = false;             //Its text was converted to UTF-8 (when that was asked for and could be done).
+    std::string strError;           //Why it couldn't be read.
+    std::string strXfer;            //Its transfer syntax.
+    std::vector<DcmElem> vecMeta;   //The meta header.
+    std::vector<DcmElem> vecData;   //The data set.
+};
+
+//A folder in /tmp for one job's files, removed with everything in it when the job ends.
+struct TempFolder {
+    fs::path path;
+    TempFolder() {
+        char szTemp[] = "/tmp/primal_dcm_XXXXXX";
+        if(mkdtemp(szTemp) == nullptr) {
+            throw std::runtime_error("cannot make a temporary folder: " + std::string(strerror(errno)));
+        }
+        path = szTemp;
+    }
+    ~TempFolder() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+    TempFolder(const TempFolder&) = delete;
+    TempFolder& operator=(const TempFolder&) = delete;
+    //Write a file in it; returns its path.
+    std::string write(const std::string& strName, const std::string& strBytes) const {
+        const fs::path filePath = path / strName;
+        std::ofstream out(filePath, std::ios::binary);
+        out.write(strBytes.data(), static_cast<std::streamsize>(strBytes.size()));
+        out.close();
+        if(!out) {
+            throw std::runtime_error("cannot write " + filePath.string());
+        }
+        return filePath.string();
+    }
+};
+
+//The path of one of DCMTK's programs.
+static std::string fDcmtk(const std::string& strProgram) {
+    return g_strDcmtkBin + "/" + strProgram;
+}
+
+//Why a DCMTK program failed, from its output: the last line the program itself wrote ("E: dcmdump: ..."), else
+//the first error of the library in it, else the first line.  The file's name is left out.
+static std::string fDcmtkError(const std::string& strOutput) {
+    std::istringstream iss(strOutput);
+    std::string strLine, strFirst, strOwn;
+    while(std::getline(iss, strLine)) {
+        if(strLine.rfind("E: ", 0) != 0 && strLine.rfind("F: ", 0) != 0) {
+            continue;
+        }
+        strLine.erase(0, 3);
+        trim(strLine);
+        if(strLine.rfind("dcm", 0) == 0 || strLine.rfind("dsr", 0) == 0 || strLine.rfind("dump2dcm", 0) == 0) {
+            const std::size_t posColon = strLine.find(": ");
+            if(posColon != std::string::npos) {
+                strOwn = strLine.substr(posColon + 2);
+                strOwn = strOwn.substr(0, strOwn.find(": reading file"));
+            }
+        }
+        if(strFirst.empty()) {
+            strFirst = strLine;
+        }
+    }
+    return !strOwn.empty() ? strOwn : !strFirst.empty() ? strFirst : fFirstLine(strOutput);
+}
+
+//Text from DCMTK's XML quoting (dcmdump +Qn, dsr2xml): &lt; &amp; &#10; and so on.
+static std::string fXmlText(const std::string& strIn) {
+    if(strIn.find('&') == std::string::npos) {
+        return strIn;
+    }
+    std::string strOut;
+    for(std::size_t i = 0; i < strIn.size(); i++) {
+        const std::size_t posEnd = strIn[i] == '&' ? strIn.find(';', i) : std::string::npos;
+        if(posEnd == std::string::npos || posEnd - i > 8) {
+            strOut += strIn[i];
+            continue;
+        }
+        const std::string strName = strIn.substr(i + 1, posEnd - i - 1);
+        if(strName == "lt") {
+            strOut += '<';
+        } else if(strName == "gt") {
+            strOut += '>';
+        } else if(strName == "amp") {
+            strOut += '&';
+        } else if(strName == "quot") {
+            strOut += '"';
+        } else if(strName == "apos") {
+            strOut += '\'';
+        } else if(strName.size() > 1 && strName[0] == '#') {
+            strOut += static_cast<char>(std::atoi(strName.c_str() + 1));
+        } else {
+            strOut += strIn[i];
+            continue;
+        }
+        i = posEnd;
+    }
+    return strOut;
+}
+
+//"gggg,eeee" at a place in dcmdump's output.
+static bool fTagAt(const std::string& strText, std::size_t pos, TagKey& key) {
+    unsigned int intValue[2] = { 0, 0 };
+    for(int i = 0; i < 9; i++) {
+        const char c = pos + i < strText.size() ? strText[pos + i] : '\0';
+        if(i == 4) {
+            if(c != ',') {
+                return false;
+            }
+            continue;
+        }
+        if(!std::isxdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+        intValue[i > 4] = intValue[i > 4] * 16 + (std::isdigit(static_cast<unsigned char>(c)) ? c - '0' : std::tolower(c) - 'a' + 10);
+    }
+    key = TagKey(static_cast<uint16_t>(intValue[0]), static_cast<uint16_t>(intValue[1]));
+    return true;
+}
+
+//Take apart what dcmdump (with +F +L -Un +Qn, and +p when only some tags are printed) wrote: one DcmDoc per
+//"# dcmdump (i/n): name" line.  Elements printed with the path of the sequence they are in are left out: only
+//top-level ones are asked for by tag.
+static std::vector<DcmDoc> fParseDcmdump(const std::string& strText) {
+    std::vector<DcmDoc> vecDocs;
+    std::vector<std::vector<DcmElem>*> vecOpen;     //The data set or the items being read, innermost last.
+    bool bInPixels = false;
+    std::size_t posNext = 0;
+    while(posNext < strText.size()) {
+        std::size_t posEnd = strText.find('\n', posNext);
+        if(posEnd == std::string::npos) {
+            posEnd = strText.size();
+        }
+        std::size_t pos = posNext;
+        posNext = posEnd + 1;
+        while(pos < posEnd && strText[pos] == ' ') {
+            pos++;
+        }
+        if(posEnd - pos < 9) {
+            continue;
+        }
+        if(strText[pos] == '#') {
+            if(strText.compare(pos, 11, "# dcmdump (") == 0) {
+                vecDocs.emplace_back();
+                vecOpen.assign(1, &vecDocs.back().vecData);
+                bInPixels = false;
+            } else if(!vecDocs.empty() && vecDocs.back().strXfer.empty() && strText.compare(pos, 23, "# Used TransferSyntax: ") == 0) {
+                //For a file with no meta header; replaced by its Transfer Syntax UID if it has one.
+                const std::string strName = strText.substr(pos + 23, posEnd - pos - 23);
+                vecDocs.back().strXfer = strName.find("Little Endian Implicit") != std::string::npos ? "1.2.840.10008.1.2"
+                                       : strName.find("Little Endian Explicit") != std::string::npos ? "1.2.840.10008.1.2.1"
+                                       : strName.find("Big Endian Explicit") != std::string::npos ? "1.2.840.10008.1.2.2" : "";
+            }
+            continue;
+        }
+        DcmElem elem;
+        if(strText[pos] != '(' || vecDocs.empty() || !fTagAt(strText, pos + 1, elem.key) || strText.compare(pos + 10, 2, ") ") != 0) {
+            continue;   //Not an element, or one inside a sequence, printed with its path: (gggg,eeee).(gggg,eeee).
+        }
+        DcmDoc& doc = vecDocs.back();
+        if(elem.key.intGroup == 0xFFFE) {
+            if(bInPixels) {
+                bInPixels = elem.key.intElement != 0xE0DD;
+            } else if(elem.key.intElement == 0xE000 && !vecOpen.back()->empty()) {
+                DcmElem& sequence = vecOpen.back()->back();
+                sequence.vecItems.emplace_back();
+                vecOpen.push_back(&sequence.vecItems.back());
+            } else if(elem.key.intElement == 0xE00D && vecOpen.size() > 1) {
+                vecOpen.pop_back();
+            }
+            continue;
+        }
+        if(bInPixels) {
+            continue;
+        }
+        elem.vr = fVRCode(strText[pos + 12], strText[pos + 13]);
+        if(!fIsVR(elem.vr)) {
+            elem.vr = VR_UN;
+        }
+        pos += 15;
+        if(strText.compare(pos, 14, "(PixelSequence") == 0) {
+            elem.bPixels = bInPixels = true;
+        } else if(elem.vr != VR_SQ) {
+            //The value, then "# length, multiplicity name".
+            std::size_t posTail = strText.rfind('#', posEnd);
+            if(posTail == std::string::npos || posTail < pos) {
+                posTail = posEnd;
+            }
+            if(strText[pos] == '[') {
+                const std::size_t posClose = strText.rfind(']', posTail);
+                if(posClose != std::string::npos && posClose > pos) {
+                    elem.strValue = fXmlText(strText.substr(pos + 1, posClose - pos - 1));
+                }
+            } else {
+                while(posTail > pos && strText[posTail - 1] == ' ') {
+                    posTail--;
+                }
+                if(strText.compare(pos, 11, "(not loaded") == 0) {
+                    elem.bNotLoaded = true;
+                } else if(strText.compare(pos, 10, "(no value ") != 0) {
+                    elem.strValue = strText.substr(pos, posTail - pos);
+                }
+            }
+        }
+        if(elem.key.intGroup == 0x0002) {
+            if(elem.key == TAG_TransferSyntaxUID && !elem.strValue.empty()) {
+                doc.strXfer = elem.strValue;
+            }
+            doc.vecMeta.push_back(std::move(elem));
+        } else {
+            vecOpen.back()->push_back(std::move(elem));
+        }
+    }
+    return vecDocs;
+}
+
+//Every element of a data set or item with this tag, at any depth, in order.
+static void fFindTag(std::vector<DcmElem>& vecData, const TagKey& key, std::vector<DcmElem*>& vecFound) {
+    for(DcmElem& elem : vecData) {
+        if(elem.key == key) {
+            vecFound.push_back(&elem);
+        }
+        for(auto& vecItem : elem.vecItems) {
+            fFindTag(vecItem, key, vecFound);
+        }
+    }
+}
+
+//The tags whose long values dcmdump left out and are needed: text and numbers, also vrNeeded's, or every one
+//(bAll).  Never the pixel data.
+static void fFindNotLoaded(const std::vector<DcmElem>& vecData, VRCode vrNeeded, bool bAll, std::set<TagKey>& setFound) {
+    for(const DcmElem& elem : vecData) {
+        if(elem.bNotLoaded && elem.key.intGroup != TAG_PixelData.intGroup && (bAll || !fIsOtherVR(elem.vr) || elem.vr == vrNeeded)) {
+            setFound.insert(elem.key);
+        }
+        for(const auto& vecItem : elem.vecItems) {
+            fFindNotLoaded(vecItem, vrNeeded, bAll, setFound);
+        }
+    }
+}
+
+//fReadDcmFiles for the files from intFrom up to intTo, in one run of dcmdump.
+static void fReadDcmBatch(const std::vector<fs::path>& vecFiles, std::size_t intFrom, std::size_t intTo, const std::vector<TagKey>& vecTags, bool bUtf8,
+                          VRCode vrNeeded, std::vector<DcmDoc>& vecDocs) {
+    //-M: long values (over 16 KB) are not read into memory or printed: without it dcmdump prints all the pixels.
+    std::vector<std::string> vecOptions = { "+F", "+L", "-Un", "+Qn" };
+    if(bUtf8) {
+        vecOptions.push_back("+U8");
+    }
+    std::vector<std::string> vecArgs = { fDcmtk("dcmdump"), "-q", "-M", "+R", "16" };
+    vecArgs.insert(vecArgs.end(), vecOptions.begin(), vecOptions.end());
+    if(!vecTags.empty()) {
+        vecArgs.push_back("+p");
+        for(const TagKey& key : vecTags) {
+            vecArgs.push_back("+P");
+            vecArgs.push_back(key.toString().substr(1, 9));
+        }
+        vecArgs.push_back("+P");
+        vecArgs.push_back("0002,0010");
+    }
+    const std::size_t intFixed = vecArgs.size();
+    for(std::size_t i = intFrom; i < intTo; i++) {
+        vecArgs.push_back(vecFiles[i].string());
+    }
+    std::string strOutput;
+    fRunCommand(vecArgs, strOutput);    //Its exit status only says that some file couldn't be read: see below.
+    std::vector<DcmDoc> vecRead = fParseDcmdump(strOutput);
+    if(vecRead.size() != intTo - intFrom) {
+        //It stopped part way.  Find the file it stops at by halves.
+        if(intTo - intFrom > 1) {
+            const std::size_t intMiddle = intFrom + (intTo - intFrom) / 2;
+            fReadDcmBatch(vecFiles, intFrom, intMiddle, vecTags, bUtf8, vrNeeded, vecDocs);
+            fReadDcmBatch(vecFiles, intMiddle, intTo, vecTags, bUtf8, vrNeeded, vecDocs);
+        } else {
+            vecDocs[intFrom] = DcmDoc();
+            vecDocs[intFrom].strError = "cannot read DICOM file: dcmdump failed: " + fFirstLine(strOutput);
+        }
+        return;
+    }
+    for(std::size_t i = intFrom; i < intTo; i++) {
+        DcmDoc& doc = vecDocs[i];
+        doc = std::move(vecRead[i - intFrom]);
+        doc.bOK = true;
+        doc.bUtf8 = bUtf8;
+        const std::string strFile = vecFiles[i].string();
+        if(doc.vecData.empty() && doc.vecMeta.empty()) {
+            //Nothing printed: it can't be read, its text can't be converted, or it has none of the tags.
+            std::vector<std::string> vecOne(vecArgs.begin(), vecArgs.begin() + static_cast<std::ptrdiff_t>(intFixed));
+            vecOne.erase(vecOne.begin() + 1);       //Without -q, so it says why.
+            vecOne.push_back(strFile);
+            if(fRunCommand(vecOne, strOutput) != 0) {
+                if(bUtf8) {
+                    fReadDcmBatch(vecFiles, i, i + 1, vecTags, false, vrNeeded, vecDocs);   //As it is, then.
+                } else {
+                    doc.bOK = false;
+                    doc.strError = "cannot read DICOM file: " + fDcmtkError(strOutput);
+                }
+                continue;
+            }
+        }
+        if(doc.strXfer.empty()) {
+            //No meta header (a bare data set), and only some tags were printed: ask what it was read as.
+            fRunCommand({ fDcmtk("dcmdump"), "-q", "-M", "+F", strFile }, strOutput);
+            const std::vector<DcmDoc> vecOne = fParseDcmdump(strOutput);
+            if(!vecOne.empty()) {
+                doc.strXfer = vecOne[0].strXfer;
+            }
+        }
+        std::set<TagKey> setNotLoaded;
+        fFindNotLoaded(doc.vecData, vrNeeded, !vecTags.empty(), setNotLoaded);
+        for(const TagKey& key : setNotLoaded) {
+            std::vector<std::string> vecOne = { fDcmtk("dcmdump"), "-q", "+M" };
+            vecOne.insert(vecOne.end(), vecOptions.begin(), vecOptions.end());
+            if(!vecTags.empty()) {
+                vecOne.push_back("+p");
+            }
+            vecOne.insert(vecOne.end(), { "+P", key.toString().substr(1, 9), strFile });
+            fRunCommand(vecOne, strOutput);
+            std::vector<DcmDoc> vecLong = fParseDcmdump(strOutput);
+            std::vector<DcmElem*> vecTo, vecFrom;
+            fFindTag(doc.vecData, key, vecTo);
+            if(!vecLong.empty()) {
+                fFindTag(vecLong[0].vecData, key, vecFrom);
+            }
+            if(vecTo.size() != vecFrom.size()) {
+                doc.bOK = false;
+                doc.strError = "cannot read the whole value of " + key.toString();
+                break;
+            }
+            for(std::size_t n = 0; n < vecTo.size(); n++) {
+                if(vecTo[n]->bNotLoaded) {
+                    vecTo[n]->strValue = std::move(vecFrom[n]->strValue);
+                    vecTo[n]->bNotLoaded = false;
+                }
+            }
+        }
+    }
+}
+
+//Read DICOM files with dcmdump, many at a time.  Returns one DcmDoc per file, in the same order; one that can't
+//be read has bOK false and strError.  Files without a meta header (a bare data set) are accepted too.
+//vecTags: only these top-level elements (much quicker); empty for everything.  bUtf8: convert the text from the
+//file's Specific Character Set to UTF-8 (a file it can't be done for is read as it is, with DcmDoc's bUtf8
+//false).  Long values of the VRs that hold bytes are left out (bNotLoaded) unless they are vrNeeded's or asked
+//for by tag; pixel data always is.
+static std::vector<DcmDoc> fReadDcmFiles(const std::vector<fs::path>& vecFiles, const std::vector<TagKey>& vecTags = {}, bool bUtf8 = false,
+                                         VRCode vrNeeded = VR_UNKNOWN) {
+    std::vector<DcmDoc> vecDocs(vecFiles.size());
+    const std::size_t intBatch = 500;
+    for(std::size_t i = 0; i < vecFiles.size(); i += intBatch) {
+        fReadDcmBatch(vecFiles, i, std::min(i + intBatch, vecFiles.size()), vecTags, bUtf8, vrNeeded, vecDocs);
+    }
+    return vecDocs;
+}
+
+static const DcmElem* fFindElem(const std::vector<DcmElem>& vecData, const TagKey& key) {
+    for(const DcmElem& elem : vecData) {
+        if(elem.key == key) {
+            return &elem;
+        }
+    }
+    return nullptr;
+}
+
+//Value of an element of a data set, an item or the meta header (elements nested inside its sequences are not
+//searched).  Multiple values are joined with \, numbers are given in decimal and UIDs as numbers; an element
+//that is present but empty gives "".  Returns false if it isn't there.
+static bool fGetDcmValue(const std::vector<DcmElem>& vecData, const TagKey& key, std::string& strValue) {
+    const DcmElem* pElem = fFindElem(vecData, key);
+    strValue = pElem ? pElem->strValue : std::string();
+    return pElem != nullptr;
+}
+
+//A change to a file: dcmodify's options (-le: sequences of undefined length, as DICOM senders mostly write them; -nrc: private elements
+//without a private creator too; +te: explicit VR), the operations ({"-i", "(gggg,eeee)=value"}), and lines for
+//its data dictionary, which give an element a VR other than its own (fDictLine).
+struct DcmChange {
+    fs::path filePath;
+    std::vector<std::string> vecOptions;
+    std::vector<std::pair<std::string, std::string>> vecOps;
+    std::set<std::string> setDict;
+    fs::path tmpPath;           //The changed copy (fChangeCopies).
+    std::string strError;       //Why it couldn't be made.
+};
+
+//A data dictionary line for a tag.  With a private creator it is for that creator's element, which would
+//otherwise keep the VR DCMTK's own dictionary has for it.
+static std::string fDictLine(const TagKey& key, VRCode vr, const std::string& strCreator = "") {
+    std::string strTag = key.toString();
+    if(!strCreator.empty()) {
+        char buffer[16];
+        snprintf(buffer, sizeof(buffer), "(%04x,\"", key.intGroup);
+        strTag = buffer + strCreator;
+        snprintf(buffer, sizeof(buffer), "\",%02x)", key.intElement & 0xFF);
+        strTag += buffer;
+    }
+    return strTag + "\t" + fVRName(vr) + "\tPrimal\t1\tPrimal\n";
+}
+
+//Add the dictionary lines for an element of an item: for its tag, and for its private creator's if it has one.
+static void fAddDictLines(const std::vector<DcmElem>& vecItem, const TagKey& key, VRCode vr, std::set<std::string>& setDict) {
+    setDict.insert(fDictLine(key, vr));
+    std::string strCreator;
+    if(key.isPrivate() && key.intElement >= 0x1000 && fGetDcmValue(vecItem, TagKey(key.intGroup, key.intElement >> 8), strCreator)
+       && !strCreator.empty() && strCreator.find_first_of("\"\t\r\n") == std::string::npos) {
+        setDict.insert(fDictLine(key, vr, strCreator));
+    }
+}
+
+//Run dcmodify on files: the same operations on each of them.  Values too long for a command line go through a
+//file.  Returns false with the reason if any of it failed (dcmodify leaves a file it can't change as it was).
+//strOutput: everything it printed.
+static bool fDcmModify(const std::vector<std::string>& vecFiles, const std::vector<std::string>& vecOptions,
+                       const std::vector<std::pair<std::string, std::string>>& vecOps, const std::set<std::string>& setDict,
+                       const TempFolder& temp, std::string& strOutput, std::string& strWhy) {
+    strOutput.clear();
+    std::vector<std::string> vecEnv;
+    if(!setDict.empty()) {
+        if(g_strDcmtkDict.empty()) {
+            strWhy = "DCMTK's data dictionary files weren't found, so an element's VR can't be changed";
+            return false;
+        }
+        std::string strLines;
+        for(const std::string& strLine : setDict) {
+            strLines += strLine;
+        }
+        vecEnv.push_back("DCMDICTPATH=" + g_strDcmtkDict + ":" + temp.write("primal.dic", strLines));
+    }
+    //Linux takes 128 KB in one argument and 2 MB in all.
+    const std::size_t intMaxValue = 100000, intMaxOps = 500000, intMaxFiles = 500;
+    for(std::size_t intOp = 0; intOp < vecOps.size(); ) {
+        std::vector<std::string> vecArgs = { fDcmtk("dcmodify"), "-nb" };
+        vecArgs.insert(vecArgs.end(), vecOptions.begin(), vecOptions.end());
+        std::size_t intBytes = 0;
+        for(int intLong = 0; intOp < vecOps.size() && intBytes < intMaxOps; intOp++) {
+            std::string strOp = vecOps[intOp].first, strArg = vecOps[intOp].second;
+            if(strArg.size() > intMaxValue) {
+                const std::size_t posEq = strArg.find('=');
+                std::string strValue = strArg.substr(posEq + 1);
+                if(strValue.size() % 2) {
+                    strValue += ' ';
+                }
+                strArg = strArg.substr(0, posEq + 1) + temp.write("long" + std::to_string(intLong++), strValue);
+                strOp += "f";       //-if, -mf: the value from a file.
+            }
+            intBytes += strArg.size() + 16;     //The argument, its pointer and the option's.
+            vecArgs.push_back(strOp);
+            vecArgs.push_back(strArg);
+        }
+        for(std::size_t i = 0; i < vecFiles.size(); i += intMaxFiles) {
+            std::vector<std::string> vecRun = vecArgs;
+            vecRun.insert(vecRun.end(), vecFiles.begin() + static_cast<std::ptrdiff_t>(i),
+                          vecFiles.begin() + static_cast<std::ptrdiff_t>(std::min(i + intMaxFiles, vecFiles.size())));
+            std::string strOne;
+            const int intExit = fRunCommand(vecRun, strOne, 0, "", vecEnv);
+            strOutput += strOne;
+            if(intExit != 0) {
+                strWhy = "dcmodify failed (exit " + std::to_string(intExit) + "): " + fDcmtkError(strOne);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+//Make a changed copy of each file beside it (<name>.primaltmp), the files with the same change together.  The
+//files themselves aren't touched: fSwapIn puts a copy in its file's place.  A copy that can't be made is
+//removed, and that change's strError says why.
+static void fChangeCopies(std::vector<DcmChange>& vecChanges, const TempFolder& temp) {
+    std::map<std::tuple<std::vector<std::string>, std::vector<std::pair<std::string, std::string>>, std::set<std::string>>, std::vector<DcmChange*>> mapGroups;
+    for(DcmChange& change : vecChanges) {
+        change.tmpPath = change.filePath.string() + ".primaltmp";
+        mapGroups[{ change.vecOptions, change.vecOps, change.setDict }].push_back(&change);
+    }
+    auto run = [&](const std::vector<DcmChange*>& vecGroup, std::string& strWhy) {
+        std::vector<std::string> vecPaths;
+        for(const DcmChange* pChange : vecGroup) {
+            std::error_code ec;
+            fs::copy_file(pChange->filePath, pChange->tmpPath, fs::copy_options::overwrite_existing, ec);
+            if(ec) {
+                strWhy = "cannot copy the file: " + ec.message();
+                return false;
+            }
+            vecPaths.push_back(pChange->tmpPath.string());
+        }
+        std::string strOutput;
+        return fDcmModify(vecPaths, vecGroup[0]->vecOptions, vecGroup[0]->vecOps, vecGroup[0]->setDict, temp, strOutput, strWhy);
+    };
+    for(auto& group : mapGroups) {
+        std::string strWhy;
+        if(run(group.second, strWhy)) {
+            continue;
+        }
+        //One at a time, to find which.
+        for(DcmChange* pChange : group.second) {
+            strWhy.clear();
+            if(!run({ pChange }, strWhy)) {
+                pChange->strError = strWhy;
+                std::error_code ec;
+                fs::remove(pChange->tmpPath, ec);
+            }
+        }
+    }
+}
+
+//Put a changed copy in its file's place.
+static bool fSwapIn(DcmChange& change) {
+    std::error_code ec;
+    fs::rename(change.tmpPath, change.filePath, ec);
+    if(ec) {
+        change.strError = "cannot replace the file: " + ec.message();
+        fs::remove(change.tmpPath, ec);
+        return false;
+    }
+    return true;
+}
+
+//The VR DCMTK's data dictionary gives a standard tag, or VR_UN if it doesn't know it.  dcmodify is asked: it adds
+//the tag, empty, to a small file, and dcmdump shows what it became.
+static VRCode fLookupVR(const TagKey& key) {
+    static std::mutex mtxVRs;
+    static std::map<TagKey, VRCode> mapVRs;
+    std::lock_guard<std::mutex> lock(mtxVRs);
+    auto it = mapVRs.find(key);
+    if(it != mapVRs.end()) {
+        return it->second;
+    }
+    TempFolder temp;
+    const std::string strFile = (temp.path / "vr.dcm").string();
+    std::string strOutput;
+    if(fRunCommand({ fDcmtk("dump2dcm"), "-q", temp.write("vr.dump", "(0008,0016) UI [1.2.840.10008.5.1.4.1.1.7]\n"), strFile }, strOutput) != 0) {
+        throw std::runtime_error("dump2dcm failed: " + fDcmtkError(strOutput));
+    }
+    fRunCommand({ fDcmtk("dcmodify"), "-q", "-nb", "-i", key.toString() + "=", strFile }, strOutput);
+    const std::vector<DcmDoc> vecDocs = fReadDcmFiles({ strFile });
+    if(!vecDocs[0].bOK) {
+        throw std::runtime_error(vecDocs[0].strError);
+    }
+    const DcmElem* pElem = fFindElem(vecDocs[0].vecData, key);
+    return mapVRs[key] = pElem ? pElem->vr : VR_UN;
+}
+
+bool fParseTagKey(const std::string& strTag, TagKey& tagKey);
 
 //One processing rule from conf_proc, prepared once per study before the files are looped over.
 //An HL7 rule's field reference (the rule's Tag): SEG-F[.C[.S]] in the usual notation, e.g. MSH-9, ORC-1,
@@ -1937,18 +2686,17 @@ struct ProcRule {
     int intOrder = 0;
     int intDest = 0;
     bool bGlobal = false;                   //Belongs to the !Global! receiver.
-    DcmTagKey tagKey;                       //Tag rules: the tag, parsed from strTag.
+    TagKey tagKey;                       //Tag rules: the tag, parsed from strTag.
     std::string strOp;                      //Tag rules: the operator by name (fRuleOperator).
     std::unique_ptr<PrimRegex> pRegexCond;  //Tag rules with the regex operator: the compiled condition.
-    DcmEVR evrFrom = EVR_UNKNOWN;           //VR rules: the VR to look for (the rule's Tag).
-    DcmEVR evrTo = EVR_UNKNOWN;             //VR rules with Modify: the VR to change it to (the Action Value).
+    VRCode vrFrom = VR_UNKNOWN;           //VR rules: the VR to look for (the rule's Tag).
+    VRCode vrTo = VR_UNKNOWN;             //VR rules with Modify: the VR to change it to (the Action Value).
     Hl7Ref hl7Ref;                          //HL7 rules: the field reference, parsed from strTag.
     bool bUsable = true;                    //False if the rule can't run (no tag, bad regex); logged once.
 };
 
-static DcmEVR fParseVR(std::string strVR);                                         //VR rules, below.
-static bool fVRChangeAllowed(DcmEVR evrFrom, DcmEVR evrTo, std::string& strWhy);
-static std::vector<std::pair<DcmItem*, DcmElement*>> fFindVR(DcmItem* pDataset, DcmEVR evr);
+static VRCode fParseVR(std::string strVR);                                         //VR rules, below.
+static bool fVRChangeAllowed(VRCode vrFrom, VRCode vrTo, std::string& strWhy);
 
 //Load the active rules for a receiver, plus the active !Global! rules, in the order they run:
 //global rules first, then the receiver's own, each by proc_order.  Tag rules get their tag key and
@@ -2041,13 +2789,13 @@ std::vector<ProcRule> fLoadRules(MYSQL* mconnect, const std::string& strRecID, c
         }
         if(rule.strType == "vr") {
             std::string strWhy;
-            if((rule.evrFrom = fParseVR(rule.strTag)) == EVR_UNKNOWN) {
+            if((rule.vrFrom = fParseVR(rule.strTag)) == VR_UNKNOWN) {
                 fWriteLog(strPUID + " PROC " + rule.strName + " has VR '" + rule.strTag + "', which isn't a DICOM VR.  Skipping rule.", "/var/log/primal/primal.log");
                 rule.bUsable = false;
-            } else if(rule.strAction == "7" && (rule.evrTo = fParseVR(rule.strActionValue)) == EVR_UNKNOWN) {
+            } else if(rule.strAction == "7" && (rule.vrTo = fParseVR(rule.strActionValue)) == VR_UNKNOWN) {
                 fWriteLog(strPUID + " PROC " + rule.strName + " has Action Value '" + rule.strActionValue + "', which isn't a DICOM VR.  Skipping rule.", "/var/log/primal/primal.log");
                 rule.bUsable = false;
-            } else if(rule.strAction == "7" && !fVRChangeAllowed(rule.evrFrom, rule.evrTo, strWhy)) {
+            } else if(rule.strAction == "7" && !fVRChangeAllowed(rule.vrFrom, rule.vrTo, strWhy)) {
                 fWriteLog(strPUID + " PROC " + rule.strName + " can't change " + rule.strTag + " to " + rule.strActionValue + ": " + strWhy + ".  Skipping rule.",
                           "/var/log/primal/primal.log");
                 rule.bUsable = false;
@@ -2059,38 +2807,9 @@ std::vector<ProcRule> fLoadRules(MYSQL* mconnect, const std::string& strRecID, c
     return vecRules;
 }
 
-//Load a DICOM file with DCMTK's dcmdata library.  Values over 4 KB (pixel data and other large
-//elements) aren't read into memory unless asked for, so this is quick even for large images.  Files
-//without a meta header (a bare data set) are accepted too.  Returns false with the reason if the file
-//can't be read as DICOM.
-bool fLoadDcmFile(const fs::path& filePath, DcmFileFormat& fileFormat, std::string& strError) {
-    OFCondition cond = fileFormat.loadFile(OFFilename(filePath.c_str()), EXS_Unknown, EGL_noChange, 4096, ERM_autoDetect);
-    if(cond.bad()) {
-        strError = std::string("cannot read DICOM file: ") + cond.text();
-        return false;
-    }
-    return true;
-}
-
-//Value of a top-level element of an item (a data set or the meta header): elements nested inside
-//sequences are not searched.  Multiple values are joined with \, numbers are given in decimal and
-//UIDs as numbers; an element that is present but empty gives "".  Returns false if it isn't there.
-bool fGetDcmValue(DcmItem* pItem, const DcmTagKey& tagKey, std::string& strValue) {
-    strValue.clear();
-    DcmElement* pElement = nullptr;
-    if(pItem == nullptr || pItem->findAndGetElement(tagKey, pElement, OFFalse).bad() || pElement == nullptr) {
-        return false;
-    }
-    OFString ofsValue;
-    if(pElement->getOFStringArray(ofsValue).good()) {
-        strValue = ofsValue.c_str();
-    }
-    return true;
-}
-
 //Parse a rule's tag, "gggg,eeee" (hex, either case, brackets and spaces allowed).  Returns false if
 //it isn't one.
-bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey) {
+bool fParseTagKey(const std::string& strTag, TagKey& tagKey) {
     std::string strHex;
     for(char c : strTag) {
         if(!std::isspace(static_cast<unsigned char>(c)) && c != '(' && c != ')') {
@@ -2106,7 +2825,7 @@ bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey) {
     if(!isHex4(strGroup) || !isHex4(strElement)) {
         return false;
     }
-    tagKey = DcmTagKey(static_cast<Uint16>(std::stoul(strGroup, nullptr, 16)), static_cast<Uint16>(std::stoul(strElement, nullptr, 16)));
+    tagKey = TagKey(static_cast<uint16_t>(std::stoul(strGroup, nullptr, 16)), static_cast<uint16_t>(std::stoul(strElement, nullptr, 16)));
     return true;
 }
 
@@ -2120,6 +2839,31 @@ bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey) {
 //The SR itself is left as it is.  If page 1 is already there (the rules ran before), nothing is made.
 //---------------------------------------------------------------------------------------------------
 
+//Random numbers from the system (getrandom on Linux), so the random values can't be worked out.
+static uint32_t fRand() {
+    thread_local std::random_device rd;
+    return static_cast<uint32_t>(rd());
+}
+
+//A new UID: 2.25 and 128 random bits as a decimal number (ISO/IEC 9834-8, as DICOM PS3.5 B.2 allows).
+static std::string fNewUID() {
+    uint32_t w[4] = { fRand(), fRand(), fRand(), fRand() };   //w[0] is the most significant.
+    std::string strDigits;
+    bool bZero = false;
+    while(!bZero) {
+        uint64_t intRem = 0;
+        bZero = true;
+        for(uint32_t& x : w) {
+            const uint64_t intCur = (intRem << 32) | x;
+            x = static_cast<uint32_t>(intCur / 10);
+            intRem = intCur % 10;
+            bZero = bZero && x == 0;
+        }
+        strDigits.insert(strDigits.begin(), static_cast<char>('0' + intRem));
+    }
+    return "2.25." + strDigits;
+}
+
 #ifndef PRIM_GS
 #define PRIM_GS "/usr/bin/gs"
 #endif
@@ -2130,9 +2874,9 @@ static fs::path fSRImagePath(const fs::path& srPath, int intPage) {
 }
 
 //Is this data set a structured report (any SR storage SOP class, 1.2.840.10008.5.1.4.1.1.88.*)?
-static bool fIsSRDataset(DcmItem* pDataset) {
+static bool fIsSRDataset(const DcmDoc& doc) {
     std::string strClass;
-    return fGetDcmValue(pDataset, DCM_SOPClassUID, strClass) && strClass.rfind("1.2.840.10008.5.1.4.1.1.88.", 0) == 0;
+    return fGetDcmValue(doc.vecData, TAG_SOPClassUID, strClass) && strClass.rfind("1.2.840.10008.5.1.4.1.1.88.", 0) == 0;
 }
 
 //DICOM date YYYYMMDD as YYYY-MM-DD; anything else as it is.
@@ -2153,14 +2897,6 @@ static std::string fSRTime(const std::string& s) {
         return strOut;
     }
     return s;
-}
-
-//DICOM date-time YYYYMMDDHHMMSS... as YYYY-MM-DD HH:MM:SS.
-static std::string fSRDateTime(const std::string& s) {
-    if(s.size() > 8) {
-        return fSRDate(s.substr(0, 8)) + " " + fSRTime(s.substr(8));
-    }
-    return fSRDate(s);
 }
 
 //DICOM person name Family^Given^Middle^Prefix^Suffix (first group only) as "Family, Given Middle".
@@ -2190,9 +2926,7 @@ static std::string fSRPName(const std::string& s) {
 
 //A measurement unit as shown: none for "no units" (UCUM 1); a UCUM code shown as its own meaning gets
 //· for . and ² for a trailing 2 after a letter (Gym2 is shown as the vendor wrote it).
-static std::string fSRUnit(const DSRCodedEntryValue& unit) {
-    const std::string strValue = unit.getCodeValue().c_str();
-    std::string strMeaning = unit.getCodeMeaning().c_str();
+static std::string fSRUnit(const std::string& strValue, std::string strMeaning) {
     if(strValue == "1" || strMeaning == "no units") {
         return "";
     }
@@ -2296,94 +3030,145 @@ static std::vector<std::string> fWrapText(const std::string& strText, size_t int
     return vecOut;
 }
 
-//The content items of an SR as lines: a container is a heading, every other item "Name: value".
-//Returns the document title (the root container's name).
-static std::string fSRLines(DSRDocument& doc, std::vector<SRLine>& vecLines) {
-    std::string strTitle;
-    DSRDocumentTree& tree = doc.getTree();
-    if(tree.gotoRoot() == 0) {
-        return strTitle;
+//One element of dsr2xml's output: its name, its own text, and the elements in it.  Attributes aren't needed.
+struct XmlNode {
+    std::string strName, strText;
+    std::vector<XmlNode> vecNodes;
+    const XmlNode* child(const char* pName) const {
+        for(const XmlNode& node : vecNodes) {
+            if(node.strName == pName) {
+                return &node;
+            }
+        }
+        return nullptr;
     }
-    do {
-        DSRContentItem& item = tree.getCurrentContentItem();
-        const size_t intLevel = tree.getLevel();
-        const std::string strName = item.getConceptName().getCodeMeaning().c_str();
-        if(intLevel <= 1) {
-            strTitle = strName;
+    //The text of the element at a path below this one, or "".
+    std::string text(std::initializer_list<const char*> path) const {
+        const XmlNode* pNode = this;
+        for(const char* pName : path) {
+            pNode = pNode->child(pName);
+            if(!pNode) {
+                return "";
+            }
+        }
+        return fXmlText(pNode->strText);
+    }
+};
+
+//Read the elements from pos to the end tag of the one they are in.
+static void fReadXml(const std::string& strXml, std::size_t& pos, XmlNode& parent) {
+    while(pos < strXml.size()) {
+        const std::size_t posTag = strXml.find('<', pos);
+        const std::size_t posEnd = posTag == std::string::npos ? std::string::npos : strXml.find('>', posTag);
+        if(posEnd == std::string::npos) {
+            pos = strXml.size();
+            return;
+        }
+        parent.strText += strXml.substr(pos, posTag - pos);
+        pos = posEnd + 1;
+        if(strXml[posTag + 1] == '/') {
+            return;
+        }
+        if(strXml[posTag + 1] == '?' || strXml[posTag + 1] == '!') {
             continue;
         }
-        SRLine line;
-        line.intIndent = (int) intLevel - 2;
-        std::string strValue;
-        switch(item.getValueType()) {
-            case DSRTypes::VT_Container:
-                line.bHeading = true;
-                break;
-            case DSRTypes::VT_Text:
-            case DSRTypes::VT_UIDRef:
-                strValue = item.getStringValue().c_str();
-                break;
-            case DSRTypes::VT_PName:
-                strValue = fSRPName(item.getStringValue().c_str());
-                break;
-            case DSRTypes::VT_Date:
-                strValue = fSRDate(item.getStringValue().c_str());
-                break;
-            case DSRTypes::VT_Time:
-                strValue = fSRTime(item.getStringValue().c_str());
-                break;
-            case DSRTypes::VT_DateTime:
-                strValue = fSRDateTime(item.getStringValue().c_str());
-                break;
-            case DSRTypes::VT_Code:
-                strValue = item.getCodeValue().getCodeMeaning().c_str();
-                break;
-            case DSRTypes::VT_Num: {
-                const DSRNumericMeasurementValue& num = item.getNumericValue();
-                strValue = num.getNumericValue().c_str();
-                if(strValue.empty()) {
-                    strValue = num.getNumericValueQualifier().getCodeMeaning().c_str();
-                } else {
-                    const std::string strUnit = fSRUnit(num.getMeasurementUnit());
-                    if(!strUnit.empty()) {
-                        strValue += " " + strUnit;
-                    }
-                }
-                break;
-            }
-            case DSRTypes::VT_Image:
-                strValue = "(image reference)";
-                break;
-            case DSRTypes::VT_Composite:
-                strValue = "(object reference)";
-                break;
-            case DSRTypes::VT_Waveform:
-                strValue = "(waveform reference)";
-                break;
-            case DSRTypes::VT_SCoord:
-            case DSRTypes::VT_SCoord3D:
-            case DSRTypes::VT_TCoord:
-                strValue = "(coordinates)";
-                break;
-            default:
-                continue;   //By-reference items and included templates.
+        XmlNode node;
+        for(std::size_t i = posTag + 1; i < posEnd && strXml[i] != '/' && !isspace(static_cast<unsigned char>(strXml[i])); i++) {
+            node.strName += strXml[i];
         }
-        if(line.bHeading) {
-            line.strText = strName;
-        } else if(strName.empty()) {
-            line.strText = strValue;
+        if(strXml[posEnd - 1] != '/') {
+            fReadXml(strXml, pos, node);
+        }
+        parent.vecNodes.push_back(std::move(node));
+    }
+}
+
+//A content item of an SR and the items under it as lines: a container is a heading, every other item
+//"Name: value".  intLevel 0 is the root container, whose name is the document's title.
+static void fSRItemLines(const XmlNode& item, int intLevel, std::string& strTitle, std::vector<SRLine>& vecLines) {
+    static const std::set<std::string> setTypes = { "container", "text", "pname", "date", "time", "datetime", "uidref", "code", "num", "image",
+                                                    "composite", "waveform", "scoord", "scoord3d", "tcoord" };
+    const std::string& strType = item.strName;
+    const std::string strName = item.text({ "concept", "meaning" });
+    std::string strValue;
+    if(strType == "text" || strType == "uidref" || strType == "date") {
+        strValue = item.text({ "value" });
+    } else if(strType == "pname") {
+        strValue = fSRPName(item.text({ "value", "last" }) + "^" + item.text({ "value", "first" }) + "^" + item.text({ "value", "middle" }));
+    } else if(strType == "time") {
+        strValue = item.text({ "value" }).substr(0, 8);         //HH:MM:SS, without the fraction.
+    } else if(strType == "datetime") {
+        strValue = item.text({ "value" }).substr(0, 19);        //YYYY-MM-DDTHH:MM:SS.
+        std::replace(strValue.begin(), strValue.end(), 'T', ' ');
+    } else if(strType == "code") {
+        strValue = item.text({ "meaning" });
+    } else if(strType == "num") {
+        strValue = item.text({ "value" });
+        if(strValue.empty()) {
+            strValue = item.text({ "qualifier", "meaning" });
         } else {
-            line.strText = strName + ": " + strValue;
+            const std::string strUnit = fSRUnit(item.text({ "unit", "value" }), item.text({ "unit", "meaning" }));
+            if(!strUnit.empty()) {
+                strValue += " " + strUnit;
+            }
         }
+    } else if(strType == "image") {
+        strValue = "(image reference)";
+    } else if(strType == "composite") {
+        strValue = "(object reference)";
+    } else if(strType == "waveform") {
+        strValue = "(waveform reference)";
+    } else if(strType != "container") {
+        strValue = "(coordinates)";
+    }
+    if(intLevel == 0) {
+        strTitle = strName;
+    } else {
+        SRLine line;
+        line.intIndent = intLevel - 1;
+        line.bHeading = strType == "container";
+        line.strText = line.bHeading ? strName : strName.empty() ? strValue : strName + ": " + strValue;
         if(!line.strText.empty()) {
             vecLines.push_back(line);
         }
-    } while(tree.iterate());
-    return strTitle;
+    }
+    for(const XmlNode& node : item.vecNodes) {
+        if(setTypes.count(node.strName) && node.child("relationship")) {
+            fSRItemLines(node, intLevel + 1, strTitle, vecLines);
+        }
+    }
+}
+
+//The content items of an SR file as lines (fSRItemLines), and the document's title.  dsr2xml reads the report.
+//Returns false with the reason if it can't.
+static bool fSRLines(const fs::path& srPath, bool bUtf8, std::vector<SRLine>& vecLines, std::string& strTitle, std::string& strWhy) {
+    std::vector<std::string> vecArgs = { fDcmtk("dsr2xml"), "-q", srPath.string() };
+    if(bUtf8) {
+        vecArgs.insert(vecArgs.begin() + 2, "+U8");
+    }
+    std::string strXml;
+    if(fRunCommand(vecArgs, strXml) != 0) {
+        vecArgs.erase(vecArgs.begin() + 1);     //Without -q, so it says why.
+        fRunCommand(vecArgs, strXml);
+        strWhy = fDcmtkError(strXml);
+        return false;
+    }
+    std::size_t pos = strXml.find("<content>");
+    if(pos == std::string::npos) {
+        strWhy = "dsr2xml gave no content";
+        return false;
+    }
+    pos += 9;
+    XmlNode content;
+    fReadXml(strXml, pos, content);
+    if(const XmlNode* pRoot = content.child("container")) {
+        fSRItemLines(*pRoot, 0, strTitle, vecLines);
+    }
+    return true;
 }
 
 //Read a binary PGM (P5, 8 bit) as Ghostscript's pgmraw writes it.
-static bool fReadPgm(const fs::path& pgmPath, unsigned int& intWidth, unsigned int& intHeight, std::vector<Uint8>& vecPixels) {
+static bool fReadPgm(const fs::path& pgmPath, unsigned int& intWidth, unsigned int& intHeight, std::string& strPixels) {
     std::ifstream in(pgmPath, std::ios::binary);
     if(!in) {
         return false;
@@ -2414,9 +3199,9 @@ static bool fReadPgm(const fs::path& pgmPath, unsigned int& intWidth, unsigned i
     if(intWidth == 0 || intHeight == 0 || intWidth > 10000 || intHeight > 10000) {
         return false;
     }
-    vecPixels.resize((size_t) intWidth * intHeight);
-    in.read(reinterpret_cast<char*>(vecPixels.data()), (std::streamsize) vecPixels.size());
-    return in.gcount() == (std::streamsize) vecPixels.size();
+    strPixels.resize((size_t) intWidth * intHeight);
+    in.read(strPixels.data(), (std::streamsize) strPixels.size());
+    return in.gcount() == (std::streamsize) strPixels.size();
 }
 
 static std::string fTrunc(const std::string& strIn, std::size_t intMax);   //Defined with the indexer below.
@@ -2430,30 +3215,25 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
         fWriteLog(strLogPrefix + "already made (" + fSRImagePath(srPath, 1).filename().string() + ").  Skipping.", "/var/log/primal/primal.log");
         return 0;
     }
-    DcmFileFormat fileFormat;
-    std::string strError;
-    if(!fLoadDcmFile(srPath, fileFormat, strError)) {
-        fWriteLog(strLogPrefix + strError, "/var/log/primal/primal.log");
+    //Everything as UTF-8 from here on (the page text and the new files' tags).
+    const DcmDoc src = fReadDcmFiles({ srPath }, {}, true)[0];
+    if(!src.bOK) {
+        fWriteLog(strLogPrefix + src.strError, "/var/log/primal/primal.log");
         return -1;
     }
-    DcmDataset* pSrc = fileFormat.getDataset();
-    if(!fIsSRDataset(pSrc)) {
+    if(!fIsSRDataset(src)) {
         fWriteLog(strLogPrefix + "not a structured report.  Skipping.", "/var/log/primal/primal.log");
         return 0;
     }
-    //Everything as UTF-8 from here on (the page text and the new files' tags).
-    OFCondition cond = fileFormat.convertToUTF8();
-    if(cond.bad()) {
-        fWriteLog(strLogPrefix + "cannot convert its text to UTF-8 (" + std::string(cond.text()) + "); characters may show wrongly.", "/var/log/primal/primal.log");
-    }
-    DSRDocument doc;
-    cond = doc.read(*pSrc);
-    if(cond.bad()) {
-        fWriteLog(strLogPrefix + "cannot read the structured report: " + std::string(cond.text()) + ".  Skipping.", "/var/log/primal/primal.log");
-        return -1;
+    if(!src.bUtf8) {
+        fWriteLog(strLogPrefix + "cannot convert its text to UTF-8; characters may show wrongly.", "/var/log/primal/primal.log");
     }
     std::vector<SRLine> vecItems;
-    std::string strTitle = fSRLines(doc, vecItems);
+    std::string strTitle, strWhy;
+    if(!fSRLines(srPath, src.bUtf8, vecItems, strTitle, strWhy)) {
+        fWriteLog(strLogPrefix + "cannot read the structured report: " + strWhy + ".  Skipping.", "/var/log/primal/primal.log");
+        return -1;
+    }
     if(strTitle.empty()) {
         strTitle = "Structured Report";
     }
@@ -2464,9 +3244,9 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
         strSeriesDesc = strTitle;
     }
     strSeriesDesc = fTrunc(strSeriesDesc, 64);   //LO: at most 64 characters.
-    auto tagValue = [&](const DcmTagKey& key) {
+    auto tagValue = [&](const TagKey& key) {
         std::string s;
-        fGetDcmValue(pSrc, key, s);
+        fGetDcmValue(src.vecData, key, s);
         return s;
     };
 
@@ -2509,14 +3289,14 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
     const size_t intPages = vecPages.size();
 
     //The header on every page.
-    const std::string strSOPUID = tagValue(DCM_SOPInstanceUID);
-    std::string strHead1 = "Patient: " + fSRPName(tagValue(DCM_PatientName)) + "    ID: " + tagValue(DCM_PatientID)
-                           + "    Birth date: " + fSRDate(tagValue(DCM_PatientBirthDate)) + "    Sex: " + tagValue(DCM_PatientSex);
-    std::string strHead2 = "Study: " + fSRDate(tagValue(DCM_StudyDate)) + " " + fSRTime(tagValue(DCM_StudyTime))
-                           + "    Accession: " + tagValue(DCM_AccessionNumber) + "    " + tagValue(DCM_StudyDescription);
-    std::string strHead3 = "Report: " + fSRDate(tagValue(DCM_ContentDate)) + " " + fSRTime(tagValue(DCM_ContentTime))
-                           + "    " + tagValue(DCM_Manufacturer) + " " + tagValue(DCM_ManufacturerModelName);
-    const std::string strCompletion = tagValue(DCM_CompletionFlag), strVerification = tagValue(DCM_VerificationFlag);
+    const std::string strSOPUID = tagValue(TAG_SOPInstanceUID);
+    std::string strHead1 = "Patient: " + fSRPName(tagValue(TAG_PatientName)) + "    ID: " + tagValue(TAG_PatientID)
+                           + "    Birth date: " + fSRDate(tagValue(TAG_PatientBirthDate)) + "    Sex: " + tagValue(TAG_PatientSex);
+    std::string strHead2 = "Study: " + fSRDate(tagValue(TAG_StudyDate)) + " " + fSRTime(tagValue(TAG_StudyTime))
+                           + "    Accession: " + tagValue(TAG_AccessionNumber) + "    " + tagValue(TAG_StudyDescription);
+    std::string strHead3 = "Report: " + fSRDate(tagValue(TAG_ContentDate)) + " " + fSRTime(tagValue(TAG_ContentTime))
+                           + "    " + tagValue(TAG_Manufacturer) + " " + tagValue(TAG_ManufacturerModelName);
+    const std::string strCompletion = tagValue(TAG_CompletionFlag), strVerification = tagValue(TAG_VerificationFlag);
     if(!strCompletion.empty() || !strVerification.empty()) {
         strHead3 += "    " + strCompletion + (strCompletion.empty() || strVerification.empty() ? "" : ", ") + strVerification;
     }
@@ -2559,16 +3339,8 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
         fWriteLog(strLogPrefix + "Ghostscript (" + std::string(PRIM_GS) + ") is not installed: install the ghostscript package.", "/var/log/primal/primal.log");
         return -1;
     }
-    char szTemp[] = "/tmp/primal_srimg_XXXXXX";
-    if(mkdtemp(szTemp) == nullptr) {
-        fWriteLog(strLogPrefix + "cannot make a temporary folder: " + std::string(strerror(errno)), "/var/log/primal/primal.log");
-        return -1;
-    }
-    const fs::path tempPath(szTemp);
-    struct TempRemover {
-        fs::path p;
-        ~TempRemover() { std::error_code ec; fs::remove_all(p, ec); }
-    } tempRemover{tempPath};
+    const TempFolder temp;
+    const fs::path& tempPath = temp.path;
     {
         std::ofstream out(tempPath / "sr.ps", std::ios::binary);
         out << ps.str();
@@ -2587,92 +3359,92 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
     }
 
     //Each page as a Secondary Capture image: the SR's patient and study, a new series.
-    char szUID[100];
-    const std::string strSeriesUID = dcmGenerateUniqueIdentifier(szUID, SITE_SERIES_UID_ROOT);
+    const std::string strSeriesUID = fNewUID();
     char szDate[16], szTime[16];
     const std::time_t tNow = std::time(nullptr);
     std::tm tmNow{};
     localtime_r(&tNow, &tmNow);
     strftime(szDate, sizeof(szDate), "%Y%m%d", &tmNow);
     strftime(szTime, sizeof(szTime), "%H%M%S", &tmNow);
-    std::string strSeriesNumber = tagValue(DCM_SeriesNumber);
+    std::string strSeriesNumber = tagValue(TAG_SeriesNumber);
     if(strSeriesNumber.empty()) {
         strSeriesNumber = "999";
     }
-    const std::vector<DcmTagKey> vecCopy = { DCM_SpecificCharacterSet, DCM_PatientName, DCM_PatientID, DCM_IssuerOfPatientID,
-        DCM_PatientBirthDate, DCM_PatientSex, DCM_StudyInstanceUID, DCM_StudyDate, DCM_StudyTime, DCM_ReferringPhysicianName,
-        DCM_StudyID, DCM_AccessionNumber, DCM_StudyDescription, DCM_InstitutionName };
-    const std::vector<DcmTagKey> vecType2 = { DCM_PatientName, DCM_PatientID, DCM_PatientBirthDate, DCM_PatientSex, DCM_StudyDate,
-        DCM_StudyTime, DCM_ReferringPhysicianName, DCM_StudyID, DCM_AccessionNumber, DCM_PatientOrientation };
+    const std::vector<TagKey> vecCopy = { TAG_SpecificCharacterSet, TAG_PatientName, TAG_PatientID, TAG_IssuerOfPatientID,
+        TAG_PatientBirthDate, TAG_PatientSex, TAG_StudyInstanceUID, TAG_StudyDate, TAG_StudyTime, TAG_ReferringPhysicianName,
+        TAG_StudyID, TAG_AccessionNumber, TAG_StudyDescription, TAG_InstitutionName };
+    const std::vector<TagKey> vecType2 = { TAG_PatientName, TAG_PatientID, TAG_PatientBirthDate, TAG_PatientSex, TAG_StudyDate,
+        TAG_StudyTime, TAG_ReferringPhysicianName, TAG_StudyID, TAG_AccessionNumber, TAG_PatientOrientation };
     int intMade = 0;
     for(size_t p = 1; p <= intPages; p++) {
         char szPgm[32];
         snprintf(szPgm, sizeof(szPgm), "p%03zu.pgm", p);
         unsigned int intW = 0, intH = 0;
-        std::vector<Uint8> vecPixels;
-        if(!fReadPgm(tempPath / szPgm, intW, intH, vecPixels)) {
+        std::string strPixels;
+        if(!fReadPgm(tempPath / szPgm, intW, intH, strPixels)) {
             fWriteLog(strLogPrefix + "cannot read page " + std::to_string(p) + " from Ghostscript.", "/var/log/primal/primal.log");
             return -1;
         }
-        DcmFileFormat outFile;
-        DcmDataset* pOut = outFile.getDataset();
-        for(const DcmTagKey& key : vecCopy) {
-            DcmElement* pElement = nullptr;
-            if(pSrc->findAndGetElement(key, pElement, OFFalse).good() && pElement) {
-                pOut->insert(dynamic_cast<DcmElement*>(pElement->clone()), OFTrue);
-            }
-        }
-        for(const DcmTagKey& key : vecType2) {
-            if(!pOut->tagExists(key)) {
-                pOut->insertEmptyElement(key);
-            }
-        }
-        const std::string strSOP = dcmGenerateUniqueIdentifier(szUID, SITE_INSTANCE_UID_ROOT);
-        const std::string strContentDate = tagValue(DCM_ContentDate), strContentTime = tagValue(DCM_ContentTime);
-        pOut->putAndInsertString(DCM_SOPClassUID, UID_SecondaryCaptureImageStorage);
-        pOut->putAndInsertString(DCM_SOPInstanceUID, strSOP.c_str());
-        pOut->putAndInsertString(DCM_SeriesInstanceUID, strSeriesUID.c_str());
-        pOut->putAndInsertString(DCM_Modality, "SC");
-        pOut->putAndInsertString(DCM_SeriesNumber, strSeriesNumber.c_str());
-        pOut->putAndInsertString(DCM_SeriesDescription, strSeriesDesc.c_str());
-        pOut->putAndInsertString(DCM_SeriesDate, strContentDate.c_str());
-        pOut->putAndInsertString(DCM_SeriesTime, strContentTime.c_str());
-        pOut->putAndInsertString(DCM_ContentDate, strContentDate.c_str());
-        pOut->putAndInsertString(DCM_ContentTime, strContentTime.c_str());
-        pOut->putAndInsertString(DCM_InstanceNumber, std::to_string(p).c_str());
-        pOut->putAndInsertString(DCM_ImageType, "DERIVED\\SECONDARY");
-        pOut->putAndInsertString(DCM_Manufacturer, "PRIMAL");
-        pOut->putAndInsertString(DCM_ConversionType, "WSD");
-        pOut->putAndInsertString(DCM_SecondaryCaptureDeviceManufacturer, "PRIMAL");
-        pOut->putAndInsertString(DCM_SecondaryCaptureDeviceSoftwareVersions, strVersionNum.c_str());
-        pOut->putAndInsertString(DCM_DateOfSecondaryCapture, szDate);
-        pOut->putAndInsertString(DCM_TimeOfSecondaryCapture, szTime);
-        pOut->putAndInsertString(DCM_DerivationDescription, ("Made by PRIMAL from structured report " + strSOPUID).substr(0, 1024).c_str());
-        pOut->putAndInsertString(DCM_BurnedInAnnotation, "YES");
-        pOut->putAndInsertUint16(DCM_SamplesPerPixel, 1);
-        pOut->putAndInsertString(DCM_PhotometricInterpretation, "MONOCHROME2");
-        pOut->putAndInsertUint16(DCM_Rows, (Uint16) intH);
-        pOut->putAndInsertUint16(DCM_Columns, (Uint16) intW);
-        pOut->putAndInsertUint16(DCM_BitsAllocated, 8);
-        pOut->putAndInsertUint16(DCM_BitsStored, 8);
-        pOut->putAndInsertUint16(DCM_HighBit, 7);
-        pOut->putAndInsertUint16(DCM_PixelRepresentation, 0);
-        pOut->putAndInsertString(DCM_WindowCenter, "128");
-        pOut->putAndInsertString(DCM_WindowWidth, "256");
-        pOut->putAndInsertUint8Array(DCM_PixelData, vecPixels.data(), (unsigned long) vecPixels.size());
-        //Written under a temporary name, so the folder never holds half a .dcm file.
+        //dump2dcm makes a file of the pixels, and dcmodify adds the rest.  Written under a temporary name, so the
+        //folder never holds half a .dcm file.
         const fs::path outPath = fSRImagePath(srPath, (int) p);
         fs::path partPath = outPath;
         partPath += ".part";
-        cond = outFile.saveFile(OFFilename(partPath.c_str()), EXS_LittleEndianExplicit);
         std::error_code ec;
-        if(cond.good()) {
-            fs::rename(partPath, outPath, ec);
-        }
-        if(cond.bad() || ec) {
+        auto failPage = [&](const std::string& strReason) {
             fs::remove(partPath, ec);
-            fWriteLog(strLogPrefix + "cannot write " + outPath.string() + ": " + (cond.bad() ? std::string(cond.text()) : ec.message()), "/var/log/primal/primal.log");
+            fWriteLog(strLogPrefix + "cannot write " + outPath.string() + ": " + strReason, "/var/log/primal/primal.log");
             return -1;
+        };
+        const std::string strRaw = temp.write("page.raw", strPixels);
+        const std::string strDump = temp.write("page.dump", "(0008,0016) UI [1.2.840.10008.5.1.4.1.1.7]\n"    //Secondary Capture Image Storage.
+            "(0028,0002) US 1\n(0028,0004) CS [MONOCHROME2]\n(0028,0010) US " + std::to_string(intH) + "\n(0028,0011) US " + std::to_string(intW)
+            + "\n(0028,0100) US 8\n(0028,0101) US 8\n(0028,0102) US 7\n(0028,0103) US 0\n(7fe0,0010) OB =" + strRaw + "\n");
+        if(fRunCommand({ fDcmtk("dump2dcm"), "-q", "+te", strDump, partPath.string() }, strOutput) != 0) {
+            return failPage("dump2dcm failed: " + fDcmtkError(strOutput));
+        }
+        std::vector<std::pair<std::string, std::string>> vecOps;
+        auto put = [&](const TagKey& key, const std::string& strValue) {
+            vecOps.emplace_back("-i", key.toString() + "=" + strValue);
+        };
+        for(const TagKey& key : vecCopy) {
+            if(const DcmElem* pElem = fFindElem(src.vecData, key)) {
+                put(key, pElem->strValue);
+            }
+        }
+        for(const TagKey& key : vecType2) {
+            if(!fFindElem(src.vecData, key) || std::find(vecCopy.begin(), vecCopy.end(), key) == vecCopy.end()) {
+                put(key, "");
+            }
+        }
+        const std::string strContentDate = tagValue(TAG_ContentDate), strContentTime = tagValue(TAG_ContentTime);
+        put(TAG_SOPInstanceUID, fNewUID());
+        put(TAG_SeriesInstanceUID, strSeriesUID);
+        put(TAG_Modality, "SC");
+        put(TAG_SeriesNumber, strSeriesNumber);
+        put(TAG_SeriesDescription, strSeriesDesc);
+        put(TAG_SeriesDate, strContentDate);
+        put(TAG_SeriesTime, strContentTime);
+        put(TAG_ContentDate, strContentDate);
+        put(TAG_ContentTime, strContentTime);
+        put(TAG_InstanceNumber, std::to_string(p));
+        put(TAG_ImageType, "DERIVED\\SECONDARY");
+        put(TAG_Manufacturer, "PRIMAL");
+        put(TAG_ConversionType, "WSD");
+        put(TAG_SecondaryCaptureDeviceManufacturer, "PRIMAL");
+        put(TAG_SecondaryCaptureDeviceSoftwareVersions, strVersionNum);
+        put(TAG_DateOfSecondaryCapture, szDate);
+        put(TAG_TimeOfSecondaryCapture, szTime);
+        put(TAG_DerivationDescription, ("Made by PRIMAL from structured report " + strSOPUID).substr(0, 1024));
+        put(TAG_BurnedInAnnotation, "YES");
+        put(TAG_WindowCenter, "128");
+        put(TAG_WindowWidth, "256");
+        if(!fDcmModify({ partPath.string() }, { "-le", "-nrc" }, vecOps, {}, temp, strOutput, strWhy)) {
+            return failPage(strWhy);
+        }
+        fs::rename(partPath, outPath, ec);
+        if(ec) {
+            return failPage(ec.message());
         }
         intMade++;
     }
@@ -2699,16 +3471,16 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
 
 //The free-text VRs a VR rule may change between: the most characters a value may have (0: no limit), and
 //whether the VR has several values separated by \ (and no line breaks).
-static bool fTextVR(DcmEVR evr, std::size_t* pMax = nullptr, bool* pMulti = nullptr) {
+static bool fTextVR(VRCode vr, std::size_t* pMax = nullptr, bool* pMulti = nullptr) {
     std::size_t intMax = 0;
     bool bMulti = false;
-    switch(evr) {
-        case EVR_SH: intMax = 16; bMulti = true; break;
-        case EVR_LO: intMax = 64; bMulti = true; break;
-        case EVR_UC: intMax = 0; bMulti = true; break;
-        case EVR_ST: intMax = 1024; break;
-        case EVR_LT: intMax = 10240; break;
-        case EVR_UT: intMax = 0; break;
+    switch(vr) {
+        case VR_SH: intMax = 16; bMulti = true; break;
+        case VR_LO: intMax = 64; bMulti = true; break;
+        case VR_UC: intMax = 0; bMulti = true; break;
+        case VR_ST: intMax = 1024; break;
+        case VR_LT: intMax = 10240; break;
+        case VR_UT: intMax = 0; break;
         default: return false;
     }
     if(pMax) {
@@ -2720,92 +3492,145 @@ static bool fTextVR(DcmEVR evr, std::size_t* pMax = nullptr, bool* pMulti = null
     return true;
 }
 
-//A VR's two letters (any case, spaces around ignored) as DCMTK's VR, or EVR_UNKNOWN.
-static DcmEVR fParseVR(std::string strVR) {
+//A VR's two letters (any case, spaces around ignored), or VR_UNKNOWN if it isn't one.
+static VRCode fParseVR(std::string strVR) {
     trim(strVR);
     std::transform(strVR.begin(), strVR.end(), strVR.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     if(strVR.size() != 2) {
-        return EVR_UNKNOWN;
+        return VR_UNKNOWN;
     }
-    const DcmVR vr(strVR.c_str());
-    return (vr.isStandard() && strVR == vr.getVRName()) ? vr.getEVR() : EVR_UNKNOWN;
+    const VRCode vr = fVRCode(strVR[0], strVR[1]);
+    return fIsVR(vr) ? vr : VR_UNKNOWN;
 }
 
-//Can a VR rule's Modify change evrFrom to evrTo?  If not, strWhy says why.
-static bool fVRChangeAllowed(DcmEVR evrFrom, DcmEVR evrTo, std::string& strWhy) {
-    const std::string strFrom = DcmVR(evrFrom).getVRName(), strTo = DcmVR(evrTo).getVRName();
-    if(evrFrom == EVR_SQ) {
+//Can a VR rule's Modify change vrFrom to vrTo?  If not, strWhy says why.
+static bool fVRChangeAllowed(VRCode vrFrom, VRCode vrTo, std::string& strWhy) {
+    const std::string strFrom = fVRName(vrFrom), strTo = fVRName(vrTo);
+    if(vrFrom == VR_SQ) {
         strWhy = "a sequence (SQ) can't be changed";
-    } else if(evrFrom == evrTo) {
+    } else if(vrFrom == vrTo) {
         strWhy = "the VR would stay " + strFrom;
-    } else if(evrTo == EVR_UN) {
+    } else if(vrTo == VR_UN) {
         return true;
-    } else if(fTextVR(evrFrom) && fTextVR(evrTo)) {
+    } else if(fTextVR(vrFrom) && fTextVR(vrTo)) {
         return true;
     } else {
-        strWhy = strFrom + " can only be changed to UN" + std::string(fTextVR(evrFrom) ? ", SH, LO, UC, ST, LT or UT" : "");
+        strWhy = strFrom + " can only be changed to UN" + std::string(fTextVR(vrFrom) ? ", SH, LO, UC, ST, LT or UT" : "");
     }
     return false;
 }
 
-//Every element of VR evr in a data set, at any depth, with the item that holds it (Pixel Data excepted).
-static std::vector<std::pair<DcmItem*, DcmElement*>> fFindVR(DcmItem* pDataset, DcmEVR evr) {
-    std::vector<std::pair<DcmItem*, DcmElement*>> vecFound;
-    DcmStack stack;
-    while(pDataset->nextObject(stack, OFTrue).good()) {
-        DcmObject* pObject = stack.top();
-        if(!pObject->isLeaf() || pObject->getVR() != evr || pObject->getTag() == DCM_PixelData || stack.card() < 2) {
-            continue;
-        }
-        DcmItem* pParent = dynamic_cast<DcmItem*>(stack.elem(1));
-        DcmElement* pElement = dynamic_cast<DcmElement*>(pObject);
-        if(pParent && pElement) {
-            vecFound.emplace_back(pParent, pElement);
+//An element of a data set: its path as dcmodify takes it, e.g. (0040,a730)[0].(0040,a160).
+struct DcmFound {
+    std::string strPath;
+    const DcmElem* pElem;
+};
+
+//Every element of VR vr in a data set, at any depth (Pixel Data excepted).  pDict, if given, gets the dictionary
+//lines dcmodify needs to change them to vrTo: for the elements, and for the private sequences they are in.
+static void fFindVR(const std::vector<DcmElem>& vecData, const std::string& strPath, VRCode vr, std::vector<DcmFound>& vecFound,
+                    std::set<std::string>* pDict = nullptr, VRCode vrTo = VR_UNKNOWN) {
+    for(const DcmElem& elem : vecData) {
+        const std::string strElem = strPath + elem.key.toString();
+        if(elem.vr == VR_SQ) {
+            const std::size_t intBefore = vecFound.size();
+            for(std::size_t i = 0; i < elem.vecItems.size(); i++) {
+                fFindVR(elem.vecItems[i], strElem + "[" + std::to_string(i) + "].", vr, vecFound, pDict, vrTo);
+            }
+            if(pDict && elem.key.isPrivate() && vecFound.size() > intBefore) {
+                fAddDictLines(vecData, elem.key, VR_SQ, *pDict);
+            }
+        } else if(elem.vr == vr && !elem.bPixels && elem.key != TAG_PixelData) {
+            vecFound.push_back({ strElem, &elem });
+            if(pDict) {
+                fAddDictLines(vecData, elem.key, vrTo, *pDict);
+            }
         }
     }
-    return vecFound;
 }
 
-//An element's value as its bytes in Explicit VR Little Endian (text without its padding).  False if
-//this VR's value can't be read this way.
-static bool fElementBytes(DcmElement* pElement, std::string& strBytes) {
+//An element's value as its bytes in Little Endian (text without its padding), from the value dcmdump gives.
+//False if it can't be read as its VR.
+static bool fElementBytes(const DcmElem& elem, std::string& strBytes) {
     strBytes.clear();
-    if(pElement->getLength() == 0) {
-        return true;
-    }
-    if(pElement->isaString()) {
-        char* pValue = nullptr;
-        Uint32 intLen = 0;
-        if(pElement->getString(pValue, intLen).bad()) {
-            return false;
-        }
-        if(pValue) {
-            strBytes.assign(pValue, intLen);
-        }
-        return true;
-    }
-    if(gLocalByteOrder != EBO_LittleEndian) {
-        return false;   //The arrays below are in this machine's byte order.
-    }
-    const void* pData = nullptr;
-    OFCondition cond = EC_IllegalCall;
-    switch(pElement->getVR()) {
-        case EVR_OB: case EVR_UN: { Uint8* p = nullptr; cond = pElement->getUint8Array(p); pData = p; break; }
-        case EVR_OW: case EVR_US: case EVR_AT: { Uint16* p = nullptr; cond = pElement->getUint16Array(p); pData = p; break; }
-        case EVR_SS: { Sint16* p = nullptr; cond = pElement->getSint16Array(p); pData = p; break; }
-        case EVR_UL: case EVR_OL: { Uint32* p = nullptr; cond = pElement->getUint32Array(p); pData = p; break; }
-        case EVR_SL: { Sint32* p = nullptr; cond = pElement->getSint32Array(p); pData = p; break; }
-        case EVR_FL: case EVR_OF: { Float32* p = nullptr; cond = pElement->getFloat32Array(p); pData = p; break; }
-        case EVR_FD: case EVR_OD: { Float64* p = nullptr; cond = pElement->getFloat64Array(p); pData = p; break; }
-        case EVR_SV: { Sint64* p = nullptr; cond = pElement->getSint64Array(p); pData = p; break; }
-        case EVR_UV: case EVR_OV: { Uint64* p = nullptr; cond = pElement->getUint64Array(p); pData = p; break; }
-        default: return false;
-    }
-    if(cond.bad() || !pData) {
+    if(elem.bNotLoaded) {
         return false;
     }
-    strBytes.assign(static_cast<const char*>(pData), pElement->getLength());
-    return true;
+    if(elem.strValue.empty()) {
+        return true;
+    }
+    auto put = [&](auto value) {
+        //This machine's byte order is little endian (PRIMAL is built for x86_64).
+        strBytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    enum { TEXT, HEX8, HEX16, AT, U16, S16, U32, S32, U64, S64, F32, F64 } kind = TEXT;
+    switch(elem.vr) {
+        case VR_OB: case VR_UN: kind = HEX8; break;
+        case VR_OW: kind = HEX16; break;
+        case VR_AT: kind = AT; break;
+        case VR_US: kind = U16; break;
+        case VR_SS: kind = S16; break;
+        case VR_UL: case VR_OL: kind = U32; break;
+        case VR_SL: kind = S32; break;
+        case VR_UV: case VR_OV: kind = U64; break;
+        case VR_SV: kind = S64; break;
+        case VR_FL: case VR_OF: kind = F32; break;
+        case VR_FD: case VR_OD: kind = F64; break;
+        default: break;
+    }
+    if(kind == TEXT) {
+        strBytes = elem.strValue;
+        return true;
+    }
+    const char* pNext = elem.strValue.c_str();
+    while(true) {
+        char* pEnd = nullptr;
+        errno = 0;
+        switch(kind) {
+            case HEX8: put(static_cast<uint8_t>(std::strtoul(pNext, &pEnd, 16))); break;
+            case HEX16: put(static_cast<uint16_t>(std::strtoul(pNext, &pEnd, 16))); break;
+            case AT: {
+                TagKey key;
+                if(*pNext != '(' || !fTagAt(pNext, 1, key) || pNext[10] != ')') {
+                    return false;
+                }
+                put(key.intGroup);
+                put(key.intElement);
+                pEnd = const_cast<char*>(pNext) + 11;
+                break;
+            }
+            case U16: put(static_cast<uint16_t>(std::strtoul(pNext, &pEnd, 10))); break;
+            case S16: put(static_cast<int16_t>(std::strtol(pNext, &pEnd, 10))); break;
+            case U32: put(static_cast<uint32_t>(std::strtoul(pNext, &pEnd, 10))); break;
+            case S32: put(static_cast<int32_t>(std::strtol(pNext, &pEnd, 10))); break;
+            case U64: put(static_cast<uint64_t>(std::strtoull(pNext, &pEnd, 10))); break;
+            case S64: put(static_cast<int64_t>(std::strtoll(pNext, &pEnd, 10))); break;
+            case F32: {
+                //The largest value, printed rounded up, would read as infinity.
+                float flt = std::strtof(pNext, &pEnd);
+                if(std::isinf(flt) && errno == ERANGE) {
+                    flt = std::copysign(std::numeric_limits<float>::max(), flt);
+                }
+                put(flt);
+                break;
+            }
+            default: {
+                double dbl = std::strtod(pNext, &pEnd);
+                if(std::isinf(dbl) && errno == ERANGE) {
+                    dbl = std::copysign(std::numeric_limits<double>::max(), dbl);
+                }
+                put(dbl);
+                break;
+            }
+        }
+        if(pEnd == pNext || (*pEnd != '\0' && *pEnd != '\\')) {
+            return false;
+        }
+        if(*pEnd == '\0') {
+            return true;
+        }
+        pNext = pEnd + 1;
+    }
 }
 
 static std::string fValidUtf8(const std::string& strIn);   //Defined with the indexer below.
@@ -2824,12 +3649,12 @@ static std::size_t fTextChars(const std::string& strValue) {
     return intChars;
 }
 
-//Does a text value fit VR evrTo?  If not, strWhy says why.
-static bool fTextFits(DcmEVR evrTo, std::string strValue, std::string& strWhy) {
+//Does a text value fit VR vrTo?  If not, strWhy says why.
+static bool fTextFits(VRCode vrTo, std::string strValue, std::string& strWhy) {
     std::size_t intMax = 0;
     bool bMulti = false;
-    fTextVR(evrTo, &intMax, &bMulti);
-    const std::string strTo = DcmVR(evrTo).getVRName();
+    fTextVR(vrTo, &intMax, &bMulti);
+    const std::string strTo = fVRName(vrTo);
     while(!strValue.empty() && (strValue.back() == ' ' || strValue.back() == '\0')) {
         strValue.pop_back();
     }
@@ -2858,13 +3683,28 @@ static bool fTextFits(DcmEVR evrTo, std::string strValue, std::string& strWhy) {
     return true;
 }
 
-//A VR rule on one file.  Returns as the other rule functions do (see below fRuleTag's comment).
-int fRuleVR(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, DcmFileFormat& fileFormat) {
+//The values a VR rule writes to files for dcmodify: files with the same value share one, so they can be changed
+//together.
+struct VRValues {
+    const TempFolder& temp;
+    std::map<std::string, std::string> mapFiles;
+    std::string file(const std::string& strBytes) {
+        auto it = mapFiles.find(strBytes);
+        if(it == mapFiles.end()) {
+            it = mapFiles.emplace(strBytes, temp.write("value" + std::to_string(mapFiles.size()), strBytes)).first;
+        }
+        return it->second;
+    }
+};
+
+//A VR rule on one file.  Returns as the other rule functions do (see below); 1 means the file is to be changed
+//as change says, which fApplyFileRules does for all the files together (fRunVRChanges).
+static int fRuleVR(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, const DcmDoc& doc, VRValues& values, DcmChange& change) {
     const std::string strFilename = filePath.filename().string();
     const std::string strPrefix = strPUID + " PROC " + rule.strName + " file " + strFilename + " ";
-    const std::string strFrom = DcmVR(rule.evrFrom).getVRName();
-    DcmDataset* pDataset = fileFormat.getDataset();
-    std::vector<std::pair<DcmItem*, DcmElement*>> vecFound = fFindVR(pDataset, rule.evrFrom);
+    const std::string strFrom = fVRName(rule.vrFrom);
+    std::vector<DcmFound> vecFound;
+    fFindVR(doc.vecData, "", rule.vrFrom, vecFound, &change.setDict, rule.vrTo);
     if(vecFound.empty()) {
         fWriteLog(strPrefix + "has no " + strFrom + " elements.  Skipping.", "/var/log/primal/primal.log");
         return 0;
@@ -2885,97 +3725,67 @@ int fRuleVR(const std::string& strPUID, const ProcRule& rule, const fs::path& fi
         return 0;
     }
 
-    //Modify.  Read every value and check it first, so a file is changed completely or not at all.
-    const std::string strTo = DcmVR(rule.evrTo).getVRName();
-    if(fileFormat.loadAllDataIntoMemory().bad()) {
-        fWriteLog(strPrefix + "can't be read completely.  Not changed.", "/var/log/primal/primal.log");
-        return -1;
+    //Modify: each element is taken out and put back with the new VR (from change.setDict) and its value.
+    const std::string strTo = fVRName(rule.vrTo);
+    change.filePath = filePath;
+    change.vecOptions = { "-le", "-nrc" };
+    if(doc.strXfer == "1.2.840.10008.1.2" || doc.strXfer == "1.2.840.10008.1.2.2") {
+        //Implicit VR doesn't write VRs in the file, and big endian is retired.
+        change.vecOptions.push_back("+te");
     }
-    std::vector<std::string> vecBytes;
-    for(const auto& found : vecFound) {
+    for(const DcmFound& found : vecFound) {
         std::string strBytes, strWhy;
-        const std::string strTag = found.second->getTag().toString().c_str();
-        if(!fElementBytes(found.second, strBytes)) {
+        const std::string strTag = found.pElem->key.toString();
+        if(!fElementBytes(*found.pElem, strBytes)) {
             fWriteLog(strPrefix + "the value of " + strTag + " (" + strFrom + ") can't be read to change it.  The file is not changed; the study will not be sent.",
                       "/var/log/primal/primal.log");
             return -1;
         }
-        if(rule.evrTo != EVR_UN && !fTextFits(rule.evrTo, strBytes, strWhy)) {
+        if(rule.vrTo != VR_UN && !fTextFits(rule.vrTo, strBytes, strWhy)) {
             fWriteLog(strPrefix + strTag + " can't be changed from " + strFrom + " to " + strTo + ": " + strWhy
                       + ".  The file is not changed; the study will not be sent.", "/var/log/primal/primal.log");
             return -1;
         }
-        vecBytes.push_back(std::move(strBytes));
-    }
-    for(std::size_t i = 0; i < vecFound.size(); i++) {
-        DcmItem* pParent = vecFound[i].first;
-        DcmElement* pOld = vecFound[i].second;
-        const bool bText = pOld->isaString();
-        DcmTag tag(pOld->getTag());
-        tag.setVR(DcmVR(rule.evrTo));
-        std::string& strBytes = vecBytes[i];
-        DcmElement* pNew = nullptr;
-        OFCondition cond;
-        if(rule.evrTo == EVR_UN) {
+        change.vecOps.emplace_back("-e", found.strPath);
+        if(rule.vrTo == VR_UN && !strBytes.empty()) {
             if(strBytes.size() % 2) {
-                strBytes += bText ? ' ' : '\0';   //Values have an even length; text is padded with a space.
+                //Values have an even length; text is padded with a space.
+                strBytes += (rule.vrFrom == VR_OB) ? '\0' : ' ';
             }
-            pNew = new DcmOtherByteOtherWord(tag);
-            cond = pNew->putUint8Array(reinterpret_cast<const Uint8*>(strBytes.data()), static_cast<unsigned long>(strBytes.size()));
+            change.vecOps.emplace_back("-if", found.strPath + "=" + values.file(strBytes));
         } else {
-            switch(rule.evrTo) {
-                case EVR_SH: pNew = new DcmShortString(tag); break;
-                case EVR_LO: pNew = new DcmLongString(tag); break;
-                case EVR_UC: pNew = new DcmUnlimitedCharacters(tag); break;
-                case EVR_ST: pNew = new DcmShortText(tag); break;
-                case EVR_LT: pNew = new DcmLongText(tag); break;
-                default: pNew = new DcmUnlimitedText(tag); break;
-            }
-            cond = pNew->putString(strBytes.data(), static_cast<Uint32>(strBytes.size()));
-        }
-        if(cond.good()) {
-            cond = pParent->insert(pNew, OFTrue);   //Replaces (and deletes) the old element.
-        }
-        if(cond.bad()) {
-            delete pNew;
-            fWriteLog(strPrefix + "can't change " + tag.toString().c_str() + " to " + strTo + ": " + cond.text()
-                      + ".  The file is not changed; the study will not be sent.", "/var/log/primal/primal.log");
-            return -1;
+            change.vecOps.emplace_back("-i", found.strPath + "=" + strBytes);
         }
     }
-
-    //Save: in the file's transfer syntax, unless that doesn't write VRs (implicit VR) or is big endian.
-    E_TransferSyntax xfer = pDataset->getOriginalXfer();
-    std::string strXferNote;
-    if(xfer == EXS_LittleEndianImplicit || xfer == EXS_BigEndianExplicit || xfer == EXS_Unknown) {
-        xfer = EXS_LittleEndianExplicit;
-        strXferNote = "  Saved as Explicit VR Little Endian, so the VRs are kept in the file.";
-    }
-    const fs::path tmpPath = filePath.string() + ".primaltmp";
-    OFCondition cond = fileFormat.saveFile(OFFilename(tmpPath.c_str()), xfer);
-    std::error_code ec;
-    if(cond.good()) {
-        fs::rename(tmpPath, filePath, ec);
-    }
-    if(cond.bad() || ec) {
-        fs::remove(tmpPath, ec);
-        fWriteLog(strPrefix + "can't be saved: " + (cond.bad() ? std::string(cond.text()) : ec.message()) + ".  The study will not be sent.",
-                  "/var/log/primal/primal.log");
-        return -1;
-    }
-    fWriteLog(strPrefix + "changed " + std::to_string(vecFound.size()) + " element(s) from " + strFrom + " to " + strTo + "." + strXferNote,
-              "/var/log/primal/primal.log");
     return 1;
 }
-//Rule functions work on one file.  They return 1 if they changed the file (so it must be read again
-//before the next rule), 0 if not, -1 on an error, and for fApplyFileRules 2 for Pass, 3 for Drop and 4 for
-//Stop, 5 when SR->SC added files to the folder.
 
-int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, DcmDataset* pDataset) {
-    std::string strLogMessage, strTagValue;
+//Make the changes a VR rule's Modify found (fRuleVR).  The files that can't be changed keep strError.
+static void fRunVRChanges(const std::string& strPUID, const ProcRule& rule, std::vector<DcmChange>& vecChanges, const TempFolder& temp) {
+    const std::string strFrom = fVRName(rule.vrFrom), strTo = fVRName(rule.vrTo);
+    fChangeCopies(vecChanges, temp);
+    for(DcmChange& change : vecChanges) {
+        const std::string strPrefix = strPUID + " PROC " + rule.strName + " file " + change.filePath.filename().string() + " ";
+        if(!change.strError.empty() || !fSwapIn(change)) {
+            fWriteLog(strPrefix + "can't be changed from " + strFrom + " to " + strTo + ": " + change.strError
+                      + ".  The file is not changed; the study will not be sent.", "/var/log/primal/primal.log");
+            continue;
+        }
+        fWriteLog(strPrefix + "changed " + std::to_string(change.vecOps.size() / 2) + " element(s) from " + strFrom + " to " + strTo + "."
+                  + (change.vecOptions.back() == "+te" ? "  Saved as Explicit VR Little Endian, so the VRs are kept in the file." : ""),
+                  "/var/log/primal/primal.log");
+    }
+}
+//Rule functions work on one file.  They return 1 if the file is to be changed (fApplyFileRules then changes all
+//such files together, and reads them again before the next rule), 0 if not, -1 on an error, and 2 for Pass, 3
+//for Drop and 4 for Stop, 5 when SR->SC added files to the folder.
+
+//A tag rule on one file.  strOldValue: the tag's value; strNewValue: the one Modify sets (when it returns 1).
+int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, const DcmDoc& doc, std::string& strTagValue, std::string& strNewValue) {
+    std::string strLogMessage;
     const std::string strFilename = filePath.filename().string();
 
-    if(!fGetDcmValue(pDataset, rule.tagKey, strTagValue)) {
+    if(!fGetDcmValue(doc.vecData, rule.tagKey, strTagValue)) {
         strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " does not contain the specified tag.  Skipping.";
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
         return 0;
@@ -3002,7 +3812,6 @@ int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& f
     if(rule.strAction == "7") {
         //Modify: set the tag to fRuleNewValue's value, as the rule test page shows it.  For regex that is
         //the tag value with each match replaced by the action value; otherwise the action value itself.
-        std::string strNewValue;
         try {
             strNewValue = fRuleNewValue(rule.strOp, rule.pRegexCond.get(), strTagValue, rule.strActionValue);
         } catch(const PrimRegexError& e) {
@@ -3015,21 +3824,6 @@ int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& f
             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
             return 0;
         }
-        //dcmodify is run without a shell, so the value reaches it exactly as it is.
-        std::string strOutput;
-        std::vector<std::string> vecArgs = { std::string(PRIM_DCMTK_BIN) + "/dcmodify", "-nb", "-m",
-                                             "(" + rule.strTag + ")=" + strNewValue, filePath.string() };
-        int intExit = fRunCommand(vecArgs, strOutput);
-        if(!strOutput.empty()) {
-            fWriteLog(strPUID + " " + filePath.string() + "\n" + strOutput, "/var/log/primal/dcmodify.log");
-        }
-        if(intExit != 0) {
-            strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " dcmodify failed (exit " + std::to_string(intExit) + "): " + fFirstLine(strOutput);
-            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-            return -1;
-        }
-        strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " set (" + rule.strTag + ") from '" + strTagValue + "' to '" + strNewValue + "'.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
         return 1;
     }
     //Pass, Drop and Stop are acted on by fApplyFileRules (see FileMarks).
@@ -3051,6 +3845,50 @@ int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& f
     strLogMessage = strPUID + " PROC " + rule.strName + " has an action of " + rule.strAction + " which is not supported.  Skipping.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
     return 0;
+}
+
+//A file a tag rule's Modify changes.
+struct TagModify {
+    fs::path filePath;
+    std::string strOld, strNew;
+    bool bOK = false;
+};
+
+//Set a tag rule's new values, the files that get the same value together.  dcmodify is run without a shell, so
+//a value reaches it exactly as it is.
+static void fRunTagModifies(const std::string& strPUID, const ProcRule& rule, std::vector<TagModify>& vecModifies) {
+    std::map<std::string, std::vector<TagModify*>> mapGroups;
+    for(TagModify& modify : vecModifies) {
+        mapGroups[modify.strNew].push_back(&modify);
+    }
+    const TempFolder temp;
+    auto run = [&](const std::vector<TagModify*>& vecGroup, std::string& strWhy) {
+        std::vector<std::string> vecPaths;
+        for(const TagModify* pModify : vecGroup) {
+            vecPaths.push_back(pModify->filePath.string());
+        }
+        std::string strOutput;
+        const bool bOK = fDcmModify(vecPaths, {}, { { "-m", rule.tagKey.toString() + "=" + vecGroup[0]->strNew } }, {}, temp, strOutput, strWhy);
+        if(!strOutput.empty()) {
+            fWriteLog(strPUID + " " + vecPaths[0] + (vecPaths.size() > 1 ? " and " + std::to_string(vecPaths.size() - 1) + " more" : "") + "\n" + strOutput,
+                      "/var/log/primal/dcmodify.log");
+        }
+        return bOK;
+    };
+    for(const auto& group : mapGroups) {
+        std::string strWhy;
+        const bool bAll = run(group.second, strWhy);
+        for(TagModify* pModify : group.second) {
+            const std::string strPrefix = strPUID + " PROC " + rule.strName + " file " + pModify->filePath.filename().string() + " ";
+            //If it failed, one at a time, to find which (setting the same value again does no harm).
+            pModify->bOK = bAll || (group.second.size() > 1 && run({ pModify }, strWhy));
+            if(pModify->bOK) {
+                fWriteLog(strPrefix + "set (" + rule.strTag + ") from '" + pModify->strOld + "' to '" + pModify->strNew + "'.", "/var/log/primal/primal.log");
+            } else {
+                fWriteLog(strPrefix + strWhy, "/var/log/primal/primal.log");
+            }
+        }
+    }
 }
 
 int fRuleDate(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath) {
@@ -3457,45 +4295,109 @@ static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath,
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
     bool bAllOK = true;
+    struct RuleFile {
+        fs::path filePath;
+        std::string strName;
+        DcmDoc doc;
+        bool bRead = false;         //doc is the file as it is now.
+        bool bReadFailed = false;   //Logged; tag and VR rules can't run on this file.
+    };
+    std::vector<RuleFile> vecRuleFiles;
     for(const fs::path& filePath : vecFiles) {
         const std::string strFilename = filePath.filename().string();
-        if(marks.setStopped.count(strFilename)) {
-            continue;   //A Stop rule matched it earlier (logged then).
+        if(!marks.setStopped.count(strFilename)) {      //Else a Stop rule matched it earlier (logged then).
+            vecRuleFiles.push_back({ filePath, strFilename, {}, false, false });
         }
-        //Read each file once, and again only after a rule changes it.
-        std::unique_ptr<DcmFileFormat> pFile;
-        bool bReadFailed = false;
-        for(const ProcRule* pRule : vecRules) {
-            const ProcRule& rule = *pRule;
-            if(!rule.bUsable) {
+    }
+    //What the rules look at.
+    std::vector<TagKey> vecTags;
+    VRCode vrNeeded = VR_UNKNOWN;
+    bool bWhole = false;
+    for(const ProcRule* pRule : vecRules) {
+        if(pRule->bUsable && pRule->strType == "tag") {
+            vecTags.push_back(pRule->tagKey);
+        } else if(pRule->bUsable && pRule->strType == "vr") {
+            bWhole = true;      //A VR rule looks at every element.
+        }
+    }
+    if(bWhole) {
+        vecTags.clear();
+    }
+
+    //Each rule on every file before the next rule: a file's rules still run in order, and the files a rule
+    //changes are changed together.  Files are read once, and again only after a rule changes them.
+    for(const ProcRule* pRule : vecRules) {
+        const ProcRule& rule = *pRule;
+        if(!rule.bUsable) {
+            continue;
+        }
+        const bool bTagRule = rule.strType == "tag", bVRRule = rule.strType == "vr";
+        if(bVRRule && fIsOtherVR(rule.vrFrom) && rule.strAction == "7" && vrNeeded != rule.vrFrom) {
+            //Its long values are needed too: read the files again.
+            vrNeeded = rule.vrFrom;
+            for(RuleFile& file : vecRuleFiles) {
+                file.bRead = false;
+            }
+        }
+        if(bTagRule || bVRRule) {
+            std::vector<fs::path> vecRead;
+            std::vector<RuleFile*> vecReadFiles;
+            for(RuleFile& file : vecRuleFiles) {
+                if(!file.bRead && !file.bReadFailed && !marks.setStopped.count(file.strName)) {
+                    vecRead.push_back(file.filePath);
+                    vecReadFiles.push_back(&file);
+                }
+            }
+            std::vector<DcmDoc> vecDocs = fReadDcmFiles(vecRead, vecTags, false, vrNeeded);
+            for(std::size_t i = 0; i < vecDocs.size(); i++) {
+                RuleFile& file = *vecReadFiles[i];
+                file.doc = std::move(vecDocs[i]);
+                file.bRead = file.doc.bOK;
+                if(!file.doc.bOK) {
+                    fWriteLog(strPUID + " PROC file " + file.strName + " " + file.doc.strError + "  Tag rules skipped for this file.", "/var/log/primal/primal.log");
+                    file.bReadFailed = true;
+                    bAllOK = false;
+                }
+            }
+        }
+        std::vector<TagModify> vecModifies;
+        std::vector<DcmChange> vecChanges;
+        std::vector<RuleFile*> vecChanging;
+        std::unique_ptr<TempFolder> pTemp;
+        std::unique_ptr<VRValues> pValues;
+        if(bVRRule) {
+            pTemp = std::make_unique<TempFolder>();
+            pValues.reset(new VRValues{ *pTemp, {} });
+        }
+        for(RuleFile& file : vecRuleFiles) {
+            const std::string& strFilename = file.strName;
+            if(marks.setStopped.count(strFilename) || ((bTagRule || bVRRule) && file.bReadFailed)) {
                 continue;
             }
             int intReturn = 0;
-            if(rule.strType == "tag" || rule.strType == "vr") {
-                if(bReadFailed) {
-                    continue;   //Already logged; tag and VR rules can't run on this file.
+            if(bTagRule) {
+                TagModify modify;
+                modify.filePath = file.filePath;
+                intReturn = fRuleTag(strPUID, rule, file.filePath, file.doc, modify.strOld, modify.strNew);
+                if(intReturn == 1) {
+                    vecModifies.push_back(std::move(modify));
+                    vecChanging.push_back(&file);
                 }
-                if(!pFile) {
-                    pFile = std::make_unique<DcmFileFormat>();
-                    std::string strError;
-                    if(!fLoadDcmFile(filePath, *pFile, strError)) {
-                        strLogMessage = strPUID + " PROC file " + strFilename + " " + strError + "  Tag rules skipped for this file.";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                        pFile.reset();
-                        bReadFailed = true;
-                        bAllOK = false;
-                        continue;
-                    }
+            } else if(bVRRule) {
+                DcmChange change;
+                intReturn = fRuleVR(strPUID, rule, file.filePath, file.doc, *pValues, change);
+                if(intReturn == 1) {
+                    vecChanges.push_back(std::move(change));
+                    vecChanging.push_back(&file);
                 }
-                intReturn = (rule.strType == "vr") ? fRuleVR(strPUID, rule, filePath, *pFile) : fRuleTag(strPUID, rule, filePath, pFile->getDataset());
             } else if(rule.strType == "date") {
-                intReturn = fRuleDate(strPUID, rule, filePath);
+                intReturn = fRuleDate(strPUID, rule, file.filePath);
             } else if(rule.strType == "time") {
-                intReturn = fRuleTime(strPUID, rule, filePath);
+                intReturn = fRuleTime(strPUID, rule, file.filePath);
             } else if(rule.strType == "datetime") {
-                intReturn = fRuleDateTime(strPUID, rule, filePath);
+                intReturn = fRuleDateTime(strPUID, rule, file.filePath);
             } else if(rule.strType == "hl7") {
-                intReturn = fRuleHL7(strPUID, rule, filePath);
+                intReturn = fRuleHL7(strPUID, rule, file.filePath);
             } else {
                 strLogMessage = strPUID + " PROC " + rule.strName + " unknown processing type: '" + rule.strType + "'";
                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -3513,13 +4415,22 @@ static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath,
                     fWriteLog(strPUID + " PROC " + rule.strName + " file " + strFilename + (intReturn == 3 ? " Drop: it will not be sent." : " Pass: it will be sent."), "/var/log/primal/primal.log");
                 }
             } else if(intReturn == 4) {
-                marks.setStopped.insert(strFilename);
-                break;              //Stop: the rest of the rules are not run on this file.
+                marks.setStopped.insert(strFilename);   //Stop: the rest of the rules are not run on this file.
             } else if(intReturn == 5) {
                 bFilesAdded = true;  //SR->SC made pages beside it; the file itself is unchanged.
-            } else if(intReturn == 1) {
-                pFile.reset();      //The file changed: read it again for the next rule.
             } else if(intReturn < 0) {
+                bAllOK = false;
+            }
+        }
+        if(!vecModifies.empty()) {
+            fRunTagModifies(strPUID, rule, vecModifies);
+        }
+        if(!vecChanges.empty()) {
+            fRunVRChanges(strPUID, rule, vecChanges, *pTemp);
+        }
+        for(std::size_t i = 0; i < vecChanging.size(); i++) {
+            vecChanging[i]->bRead = false;      //Read it again for the next rule.
+            if(bTagRule ? !vecModifies[i].bOK : !vecChanges[i].strError.empty()) {
                 bAllOK = false;
             }
         }
@@ -3541,7 +4452,12 @@ static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::p
     std::vector<const ProcRule*> vecFileRules;
     auto runFileRules = [&]() {
         if(!vecFileRules.empty()) {
-            bAllOK = fApplyFileRules(strPUID, dirPath, vecFileRules, marks, bFilesAdded) && bAllOK;
+            try {
+                bAllOK = fApplyFileRules(strPUID, dirPath, vecFileRules, marks, bFilesAdded) && bAllOK;
+            } catch(const std::exception& e) {
+                fWriteLog(strPUID + " PROC The rules could not be applied: " + e.what() + ".", "/var/log/primal/primal.log");
+                bAllOK = false;
+            }
             vecFileRules.clear();
         }
     };
@@ -3596,15 +4512,27 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
     if(!bAnyChange) {
         return 0;
     }
+    //Only the tags the rules look at, unless a VR rule needs every element.
+    std::vector<TagKey> vecTags = { TAG_SOPClassUID };
+    for(const ProcRule* pRule : vecTagRules) {
+        vecTags.push_back(pRule->tagKey);
+    }
+    if(std::any_of(vecTagRules.begin(), vecTagRules.end(), [](const ProcRule* pRule) { return pRule->strType == "vr"; })) {
+        vecTags.clear();
+    }
+    std::vector<fs::path> vecFiles;
     for(const fs::path& filePath : fListDcmFiles(dirPath)) {
-        const std::string strFilename = filePath.filename().string();
-        if(marks.setStopped.count(strFilename)) {
-            continue;
+        if(!marks.setStopped.count(filePath.filename().string())) {
+            vecFiles.push_back(filePath);
         }
-        DcmFileFormat fileFormat;
-        std::string strError;
-        if(!fLoadDcmFile(filePath, fileFormat, strError)) {
-            fWriteLog(strPUID + " PROC file " + strFilename + " " + strError, "/var/log/primal/primal.log");
+    }
+    const std::vector<DcmDoc> vecDocs = fReadDcmFiles(vecFiles, vecTags);
+    for(std::size_t i = 0; i < vecFiles.size(); i++) {
+        const fs::path& filePath = vecFiles[i];
+        const DcmDoc& doc = vecDocs[i];
+        const std::string strFilename = filePath.filename().string();
+        if(!doc.bOK) {
+            fWriteLog(strPUID + " PROC file " + strFilename + " " + doc.strError, "/var/log/primal/primal.log");
             return -1;
         }
         const bool bDroppedShared = marks.setDropped.count(strFilename) > 0;
@@ -3614,14 +4542,16 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
             std::string strTagValue;
             if(pRule->strType == "vr") {
                 //A VR rule matches a file that has an element of its VR; its Modify always changes it.
-                if(fFindVR(fileFormat.getDataset(), pRule->evrFrom).empty()) {
+                std::vector<DcmFound> vecFound;
+                fFindVR(doc.vecData, "", pRule->vrFrom, vecFound);
+                if(vecFound.empty()) {
                     continue;
                 }
                 if(pRule->strAction == "7") {
                     fWriteLog(strPUID + " PROC " + pRule->strName + " would change the " + pRule->strTag + " elements of " + strFilename + ".", "/var/log/primal/primal.log");
                     return 1;
                 }
-            } else if(!fGetDcmValue(fileFormat.getDataset(), pRule->tagKey, strTagValue)) {
+            } else if(!fGetDcmValue(doc.vecData, pRule->tagKey, strTagValue)) {
                 continue;
             }
             try {
@@ -3640,7 +4570,7 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
                 }
                 if(pRule->strAction == "8") {
                     //SR->SC adds pages unless the shared study already has them.
-                    if(fIsSRDataset(fileFormat.getDataset()) && !fs::exists(fSRImagePath(filePath, 1))) {
+                    if(fIsSRDataset(doc) && !fs::exists(fSRImagePath(filePath, 1))) {
                         fWriteLog(strPUID + " PROC " + pRule->strName + " would make images of the structured report " + strFilename + ".", "/var/log/primal/primal.log");
                         return 1;
                     }
@@ -3669,7 +4599,7 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
 //  - Directory receivers (rec_type 2): files are copied into rec_dir by FTP, SCP, SMB or anything
 //    else, with any names and in any subfolders.  Once a file has stopped changing it is moved into
 //    a study folder <rec_dir>/<PUID>/<SOPInstanceUID>.dcm, grouped by Study Instance UID.
-//Every pass, files in study folders that aren't in the image table yet are read with dcmdata and
+//Every pass, files in study folders that aren't in the image table yet are read with dcmdump and
 //recorded in the patient, study, study_puid, series, image and receive tables.  fEndReceive then ends
 //the receive once no file has arrived for rec_time_out seconds, as before.
 //---------------------------------------------------------------------------------------------------
@@ -4091,54 +5021,62 @@ static long long fFileAgeSeconds(const fs::path& filePath) {
     return std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - ft).count();
 }
 
-//Read the values PRIMAL records from a DICOM file, with DCMTK's dcmdata library.  Returns false (with
-//the reason) if it can't be read as DICOM or has no Study or SOP Instance UID.
-static bool fReadDcmInfo(const fs::path& filePath, DcmInfo& info, std::string& strError) {
-    DcmFileFormat fileFormat;
-    if(!fLoadDcmFile(filePath, fileFormat, strError)) {
-        return false;
+//The values PRIMAL records from DICOM files, read many at a time: one result per file, in the same order.
+struct DcmInfoResult {
+    DcmInfo info;
+    bool bOK = false;
+    std::string strError;       //Why not: it can't be read as DICOM, or it has no Study or SOP Instance UID.
+};
+static std::vector<DcmInfoResult> fReadDcmInfos(const std::vector<fs::path>& vecFiles) {
+    static const std::vector<TagKey> vecTags = { TAG_SpecificCharacterSet, TAG_StudyInstanceUID, TAG_SeriesInstanceUID, TAG_SOPInstanceUID, TAG_StudyDescription,
+        TAG_AccessionNumber, TAG_PatientName, TAG_PatientID, TAG_PatientBirthDate, TAG_SeriesDescription, TAG_StudyDate, TAG_StudyTime, TAG_Modality,
+        TAG_SourceApplicationEntityTitle };
+    //The database is UTF-8: the files' text is converted from their Specific Character Set.
+    const std::vector<DcmDoc> vecDocs = fReadDcmFiles(vecFiles, vecTags, true);
+    std::vector<DcmInfoResult> vecResults(vecFiles.size());
+    for(std::size_t i = 0; i < vecFiles.size(); i++) {
+        const DcmDoc& doc = vecDocs[i];
+        DcmInfoResult& result = vecResults[i];
+        if(!doc.bOK) {
+            result.strError = doc.strError;
+            continue;
+        }
+        if(!doc.bUtf8) {
+            //An unknown or missing character set with non-ASCII text: fValidUtf8 below reads any byte that isn't
+            //UTF-8 as Latin-1.
+            std::string strCharset;
+            fGetDcmValue(doc.vecData, TAG_SpecificCharacterSet, strCharset);
+            fLogOnce("charset " + strCharset, "RECV  Cannot convert text in Specific Character Set '" + strCharset + "' to UTF-8 (first seen in "
+                     + vecFiles[i].string() + "): bytes that aren't UTF-8 are read as Latin-1.");
+        }
+        auto get = [](const std::vector<DcmElem>& vecData, const TagKey& key) {
+            std::string strValue;
+            fGetDcmValue(vecData, key, strValue);
+            trim(strValue);
+            return fValidUtf8(strValue);
+        };
+        DcmInfo& info = result.info;
+        info.strSIUID = get(doc.vecData, TAG_StudyInstanceUID);
+        info.strSERUID = get(doc.vecData, TAG_SeriesInstanceUID);
+        info.strSOPIUID = get(doc.vecData, TAG_SOPInstanceUID);
+        info.strStudyDesc = get(doc.vecData, TAG_StudyDescription);
+        info.strAccn = get(doc.vecData, TAG_AccessionNumber);
+        info.strPName = get(doc.vecData, TAG_PatientName);
+        info.strMRN = get(doc.vecData, TAG_PatientID);
+        info.strDOB = get(doc.vecData, TAG_PatientBirthDate);
+        info.strSeriesDesc = get(doc.vecData, TAG_SeriesDescription);
+        info.strStudyDate = get(doc.vecData, TAG_StudyDate);
+        info.strStudyTime = get(doc.vecData, TAG_StudyTime);
+        info.strModality = get(doc.vecData, TAG_Modality);
+        info.strSourceAET = get(doc.vecMeta, TAG_SourceApplicationEntityTitle);   //Sending AE title; storescp writes it into the meta header.
+        info.strXfer = fValidUtf8(doc.strXfer);
+        if(info.strSIUID.empty() || info.strSOPIUID.empty()) {
+            result.strError = "no StudyInstanceUID or SOPInstanceUID";
+            continue;
+        }
+        result.bOK = true;
     }
-    DcmDataset* pDataset = fileFormat.getDataset();
-    DcmMetaInfo* pMeta = fileFormat.getMetaInfo();
-    //The database is UTF-8: convert the file's text (in memory only) from its Specific Character Set.
-    //If that isn't possible (an unknown or missing character set with non-ASCII text), fValidUtf8 below
-    //reads any byte that isn't UTF-8 as Latin-1.
-    std::string strCharset;
-    fGetDcmValue(pDataset, DCM_SpecificCharacterSet, strCharset);
-    OFCondition condUtf8 = fileFormat.convertToUTF8();
-    if(condUtf8.bad()) {
-        fLogOnce("charset " + strCharset, "RECV  Cannot convert text in Specific Character Set '" + strCharset + "' to UTF-8 (" + std::string(condUtf8.text())
-                 + ", first seen in " + filePath.string() + "): bytes that aren't UTF-8 are read as Latin-1.");
-    }
-    auto get = [](DcmItem* pItem, const DcmTagKey& tagKey) {
-        std::string strValue;
-        fGetDcmValue(pItem, tagKey, strValue);
-        trim(strValue);
-        return fValidUtf8(strValue);
-    };
-    info.strSIUID = get(pDataset, DCM_StudyInstanceUID);
-    info.strSERUID = get(pDataset, DCM_SeriesInstanceUID);
-    info.strSOPIUID = get(pDataset, DCM_SOPInstanceUID);
-    info.strStudyDesc = get(pDataset, DCM_StudyDescription);
-    info.strAccn = get(pDataset, DCM_AccessionNumber);
-    info.strPName = get(pDataset, DCM_PatientName);
-    info.strMRN = get(pDataset, DCM_PatientID);
-    info.strDOB = get(pDataset, DCM_PatientBirthDate);
-    info.strSeriesDesc = get(pDataset, DCM_SeriesDescription);
-    info.strStudyDate = get(pDataset, DCM_StudyDate);
-    info.strStudyTime = get(pDataset, DCM_StudyTime);
-    info.strModality = get(pDataset, DCM_Modality);
-    info.strSourceAET = get(pMeta, DCM_SourceApplicationEntityTitle);   //Sending AE title; storescp writes it into the meta header.
-    info.strXfer = get(pMeta, DCM_TransferSyntaxUID);
-    if(info.strXfer.empty()) {
-        //A bare data set has no meta header: use the transfer syntax it was read in.
-        info.strXfer = DcmXfer(pDataset->getOriginalXfer()).getXferID();
-    }
-    if(info.strSIUID.empty() || info.strSOPIUID.empty()) {
-        strError = "no StudyInstanceUID or SOPInstanceUID";
-        return false;
-    }
-    return true;
+    return vecResults;
 }
 
 //Record one received file.  All of a file's rows are written in one transaction: if anything fails
@@ -4293,19 +5231,21 @@ static void fIndexStudyFolder(MYSQL* mconnect, const RecvConf& rec, const fs::pa
         }
         mysql_free_result(result);
     }
-    int intRecorded = 0;
+    std::vector<fs::path> vecNew;
     for(const fs::path& filePath : vecFiles) {
-        const std::string strFilename = filePath.filename().string();
-        if(setRecorded.count(strFilename) || fFileAgeSeconds(filePath) < 2) {
+        if(!setRecorded.count(filePath.filename().string()) && fFileAgeSeconds(filePath) >= 2) {
+            vecNew.push_back(filePath);
+        }
+    }
+    int intRecorded = 0;
+    const std::vector<DcmInfoResult> vecInfos = fReadDcmInfos(vecNew);
+    for(std::size_t i = 0; i < vecNew.size(); i++) {
+        const fs::path& filePath = vecNew[i];
+        if(!vecInfos[i].bOK) {
+            fLogOnce("read:" + filePath.string(), strPUID + " RECV  Cannot read " + filePath.string() + ": " + vecInfos[i].strError + "  It is not recorded (will keep trying until the study ends).");
             continue;
         }
-        DcmInfo info;
-        std::string strError;
-        if(!fReadDcmInfo(filePath, info, strError)) {
-            fLogOnce("read:" + filePath.string(), strPUID + " RECV  Cannot read " + filePath.string() + ": " + strError + "  It is not recorded (will keep trying until the study ends).");
-            continue;
-        }
-        if(fRecordImage(mconnect, rec, strPUID, dirPath, strFilename, info)) {
+        if(fRecordImage(mconnect, rec, strPUID, dirPath, filePath.filename().string(), vecInfos[i].info)) {
             intRecorded++;
         }
     }
@@ -4587,13 +5527,12 @@ static void fIntakeDropFiles(MYSQL* mconnect, const RecvConf& rec) {
     //Sort the finished files into DICOM and other files.
     std::vector<std::pair<fs::path, DcmInfo>> vecDicom;
     std::vector<std::pair<fs::path, std::string>> vecOther;    //File, and why it isn't DICOM.
-    for(const fs::path& filePath : vecReady) {
-        DcmInfo info;
-        std::string strError;
-        if(fReadDcmInfo(filePath, info, strError)) {
-            vecDicom.emplace_back(filePath, info);
+    const std::vector<DcmInfoResult> vecInfos = fReadDcmInfos(vecReady);
+    for(std::size_t i = 0; i < vecReady.size(); i++) {
+        if(vecInfos[i].bOK) {
+            vecDicom.emplace_back(vecReady[i], vecInfos[i].info);
         } else {
-            vecOther.emplace_back(filePath, strError);
+            vecOther.emplace_back(vecReady[i], vecInfos[i].strError);
         }
     }
 
@@ -4750,65 +5689,91 @@ static void fIntakeDropFiles(MYSQL* mconnect, const RecvConf& rec) {
     fRemoveEmptyDropFolders(rec, lngSettle);
 }
 
-//Set or create top-level tags in one DICOM file, then save it (to a temporary file first, swapped in
-//only once written, so a failure never leaves a half-written image).  Private tags (odd group,
-//element gggg,bbxx with bb >= 0x10) get their private creator (gggg,00bb) added if the file has none:
-//mapCreators gives the creator for a block if package.conf set one, otherwise "PRIMAL" is used.
-//Private values are stored as LO, since the dictionary doesn't know them.  Returns false (with the
-//reason) if the file can't be read, a value can't be set, or it can't be saved.
-static bool fSetDicomTags(const fs::path& filePath, const std::vector<std::pair<DcmTagKey, std::string>>& vecTags,
-                          const std::map<DcmTagKey, std::string>& mapCreators, std::string& strError) {
-    DcmFileFormat fileFormat;
-    if(!fLoadDcmFile(filePath, fileFormat, strError)) {
-        return false;
-    }
-    DcmDataset* pDataset = fileFormat.getDataset();
-    //Everything must be in memory: the file is about to be replaced.
-    OFCondition cond = pDataset->loadAllDataIntoMemory();
-    if(cond.bad()) {
-        strError = std::string("cannot read the whole file: ") + cond.text();
-        return false;
-    }
-    for(const auto& tagValue : vecTags) {
-        const DcmTagKey& key = tagValue.first;
-        DcmTag tag(key);
-        if(key.isPrivate() && key.getElement() >= 0x1000) {
-            DcmTagKey creatorKey(key.getGroup(), key.getElement() >> 8);
-            if(!pDataset->tagExists(creatorKey)) {
-                auto itCreator = mapCreators.find(creatorKey);
-                const std::string strCreator = itCreator != mapCreators.end() ? itCreator->second : "PRIMAL";
-                DcmTag creatorTag(creatorKey, EVR_LO);
-                cond = pDataset->putAndInsertString(creatorTag, strCreator.c_str(), OFTrue);
-                if(cond.bad()) {
-                    strError = "cannot add private creator " + std::string(creatorKey.toString().c_str()) + ": " + cond.text();
-                    return false;
+//Set or create top-level tags in a study's DICOM files.  Each file is changed in a copy, swapped in only once it
+//is written, so a failure never leaves a half-written image.  Private tags (odd group, element gggg,bbxx with
+//bb >= 0x10) get their private creator (gggg,00bb) added if the file has none: mapCreators gives the creator
+//for a block if package.conf set one, otherwise "PRIMAL" is used.  Private values are stored as LO, since the
+//dictionary doesn't know them.  Returns the files that couldn't be read or changed, with the reason.
+static std::map<fs::path, std::string> fSetDicomTags(const std::vector<fs::path>& vecFiles, const std::vector<std::pair<TagKey, std::string>>& vecTags,
+                                                     const std::map<TagKey, std::string>& mapCreators) {
+    std::map<fs::path, std::string> mapFailed;
+    auto creatorOf = [](const TagKey& key) { return TagKey(key.intGroup, key.intElement >> 8); };
+    auto isPrivateData = [](const TagKey& key) { return key.isPrivate() && key.intElement >= 0x1000; };
+    try {
+        //The VR each tag is to have, and what the files have of the tags and their private creators.
+        std::map<TagKey, VRCode> mapVRs;
+        std::vector<TagKey> vecRead;
+        for(const auto& tagValue : vecTags) {
+            const TagKey& key = tagValue.first;
+            VRCode vr = key.isPrivate() ? VR_LO : fLookupVR(key);
+            if(vr == VR_UN) {
+                vr = VR_LO;
+            }
+            if(vr == VR_SQ) {
+                throw std::runtime_error("cannot set " + key.toString() + ": it is a sequence");
+            }
+            if(mapVRs.emplace(key, vr).second) {
+                vecRead.push_back(key);
+            }
+            if(isPrivateData(key) && std::find(vecRead.begin(), vecRead.end(), creatorOf(key)) == vecRead.end()) {
+                vecRead.push_back(creatorOf(key));
+            }
+        }
+        const std::vector<DcmDoc> vecDocs = fReadDcmFiles(vecFiles, vecRead);
+        std::vector<DcmChange> vecChanges;
+        for(std::size_t i = 0; i < vecFiles.size(); i++) {
+            if(!vecDocs[i].bOK) {
+                mapFailed[vecFiles[i]] = vecDocs[i].strError;
+                continue;
+            }
+            DcmChange change;
+            change.filePath = vecFiles[i];
+            change.vecOptions = { "-le", "-nrc" };
+            std::vector<DcmElem> vecNow = vecDocs[i].vecData;     //Its elements as they will be.
+            for(const auto& tagValue : vecTags) {
+                const TagKey& key = tagValue.first;
+                const VRCode vr = mapVRs[key];
+                if(isPrivateData(key) && !fFindElem(vecNow, creatorOf(key))) {
+                    auto itCreator = mapCreators.find(creatorOf(key));
+                    DcmElem creator;
+                    creator.key = creatorOf(key);
+                    creator.vr = VR_LO;
+                    creator.strValue = itCreator != mapCreators.end() ? itCreator->second : "PRIMAL";
+                    change.vecOps.emplace_back("-i", creator.key.toString() + "=" + creator.strValue);
+                    vecNow.push_back(creator);
+                }
+                const DcmElem* pElem = fFindElem(vecNow, key);
+                if(pElem && pElem->vr != vr) {
+                    change.vecOps.emplace_back("-e", key.toString());       //Put back with its new VR.
+                }
+                if(key.isPrivate() || fLookupVR(key) == VR_UN) {
+                    fAddDictLines(vecNow, key, vr, change.setDict);
+                }
+                change.vecOps.emplace_back("-i", key.toString() + "=" + tagValue.second);
+                if(!pElem) {
+                    DcmElem elem;
+                    elem.key = key;
+                    elem.vr = vr;
+                    vecNow.push_back(elem);
+                } else {
+                    const_cast<DcmElem*>(pElem)->vr = vr;
                 }
             }
-            tag.setVR(EVR_LO);
-        } else if(tag.getEVR() == EVR_UNKNOWN || tag.getEVR() == EVR_UN) {
-            tag.setVR(EVR_LO);
+            vecChanges.push_back(std::move(change));
         }
-        cond = pDataset->putAndInsertString(tag, tagValue.second.c_str(), OFTrue);
-        if(cond.bad()) {
-            strError = "cannot set " + std::string(key.toString().c_str()) + " to '" + tagValue.second + "': " + cond.text();
-            return false;
+        const TempFolder temp;
+        fChangeCopies(vecChanges, temp);
+        for(DcmChange& change : vecChanges) {
+            if(!change.strError.empty() || !fSwapIn(change)) {
+                mapFailed[change.filePath] = change.strError;
+            }
+        }
+    } catch(const std::exception& e) {
+        for(const fs::path& filePath : vecFiles) {
+            mapFailed.emplace(filePath, e.what());
         }
     }
-    const fs::path tmpPath = filePath.string() + ".primaltmp";
-    cond = fileFormat.saveFile(OFFilename(tmpPath.c_str()), EXS_Unknown);
-    std::error_code ec;
-    if(cond.bad()) {
-        fs::remove(tmpPath, ec);
-        strError = std::string("cannot save: ") + cond.text();
-        return false;
-    }
-    fs::rename(tmpPath, filePath, ec);
-    if(ec) {
-        fs::remove(tmpPath, ec);
-        strError = "cannot replace the file: " + ec.message();
-        return false;
-    }
-    return true;
+    return mapFailed;
 }
 
 //Record a study's images again from its files, after package.conf tags changed them, so the database
@@ -4882,14 +5847,16 @@ static bool fReRecordStudy(MYSQL* mconnect, const std::string& strPUID, const fs
 
     //Record every image again from the updated files.
     int intRecorded = 0, intFailed = 0;
-    for(const fs::path& filePath : fListDcmFiles(dirPath)) {
-        DcmInfo info;
-        std::string strError;
-        if(fReadDcmInfo(filePath, info, strError) && fRecordImage(mconnect, rec, strPUID, dirPath, filePath.filename().string(), info)) {
+    const std::vector<fs::path> vecFiles = fListDcmFiles(dirPath);
+    const std::vector<DcmInfoResult> vecInfos = fReadDcmInfos(vecFiles);
+    for(std::size_t i = 0; i < vecFiles.size(); i++) {
+        const std::string strFilename = vecFiles[i].filename().string();
+        const std::string& strError = vecInfos[i].strError;
+        if(vecInfos[i].bOK && fRecordImage(mconnect, rec, strPUID, dirPath, strFilename, vecInfos[i].info)) {
             intRecorded++;
         } else {
             intFailed++;
-            fWriteLog(strPUID + " RECV  Cannot re-record " + filePath.filename().string() + (strError.empty() ? "" : ": " + strError), "/var/log/primal/primal.log");
+            fWriteLog(strPUID + " RECV  Cannot re-record " + strFilename + (strError.empty() ? "" : ": " + strError), "/var/log/primal/primal.log");
         }
     }
     fWriteLog(strPUID + " RECV  Re-recorded " + std::to_string(intRecorded) + " image(s) after package.conf changed them" + (intFailed ? "; " + std::to_string(intFailed) + " failed" : "") + ".", "/var/log/primal/primal.log");
@@ -4931,18 +5898,20 @@ static void fRecordNewFiles(MYSQL* mconnect, const std::string& strPUID, const f
         mysql_free_result(result);
     }
     int intRecorded = 0;
+    std::vector<fs::path> vecNew;
     for(const fs::path& filePath : fListDcmFiles(dirPath)) {
-        const std::string strFilename = filePath.filename().string();
-        if(setRecorded.count(strFilename)) {
+        if(!setRecorded.count(filePath.filename().string())) {
+            vecNew.push_back(filePath);
+        }
+    }
+    const std::vector<DcmInfoResult> vecInfos = fReadDcmInfos(vecNew);
+    for(std::size_t i = 0; i < vecNew.size(); i++) {
+        const std::string strFilename = vecNew[i].filename().string();
+        if(!vecInfos[i].bOK) {
+            fWriteLog(strPUID + " PROC New file " + strFilename + " is not recorded: " + vecInfos[i].strError, "/var/log/primal/primal.log");
             continue;
         }
-        DcmInfo info;
-        std::string strError;
-        if(!fReadDcmInfo(filePath, info, strError)) {
-            fWriteLog(strPUID + " PROC New file " + strFilename + " is not recorded: " + strError, "/var/log/primal/primal.log");
-            continue;
-        }
-        if(fRecordImage(mconnect, rec, strPUID, dirPath, strFilename, info)) {
+        if(fRecordImage(mconnect, rec, strPUID, dirPath, strFilename, vecInfos[i].info)) {
             intRecorded++;
         }
     }
@@ -4969,8 +5938,8 @@ void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::pa
     std::ifstream in(confPath);
     std::string strLine, strSection;
     std::map<std::string, std::string> mapValues;                     //Keys outside [replace.create].
-    std::vector<std::pair<DcmTagKey, std::string>> vecTags;           //[replace.create] tags, in order.
-    std::map<DcmTagKey, std::string> mapCreators;                     //[replace.create] private creators.
+    std::vector<std::pair<TagKey, std::string>> vecTags;           //[replace.create] tags, in order.
+    std::map<TagKey, std::string> mapCreators;                     //[replace.create] private creators.
     while(std::getline(in, strLine)) {
         if(!strLine.empty() && strLine.back() == '\r') {
             strLine.pop_back();
@@ -4993,12 +5962,12 @@ void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::pa
         trim(strKey);
         trim(strValue);
         if(strSection == "replace.create") {
-            DcmTagKey key;
+            TagKey key;
             if(!fParseTagKey(strKey, key)) {
                 fWriteLog(strPUID + " RECV  package.conf [replace.create] '" + strKey + "' is not a tag (gggg,eeee); ignored.", "/var/log/primal/primal.log");
-            } else if(key.getGroup() == 0x0002 || key.getElement() == 0x0000 || key == DCM_PixelData) {
+            } else if(key.intGroup == 0x0002 || key.intElement == 0x0000 || key == TAG_PixelData) {
                 fWriteLog(strPUID + " RECV  package.conf [replace.create] " + strKey + " can't be set (file meta, group length or pixel data); ignored.", "/var/log/primal/primal.log");
-            } else if(key.isPrivate() && key.getElement() >= 0x0010 && key.getElement() <= 0x00FF) {
+            } else if(key.isPrivate() && key.intElement >= 0x0010 && key.intElement <= 0x00FF) {
                 mapCreators[key] = strValue;    //A private creator: used where an image has none.
             } else {
                 vecTags.emplace_back(key, strValue);
@@ -5013,18 +5982,14 @@ void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::pa
     if(!vecTags.empty()) {
         std::string strTagList;
         for(const auto& tagValue : vecTags) {
-            strTagList += (strTagList.empty() ? "" : ", ") + std::string(tagValue.first.toString().c_str()) + "=" + tagValue.second;
+            strTagList += (strTagList.empty() ? "" : ", ") + tagValue.first.toString() + "=" + tagValue.second;
         }
-        int intDone = 0, intFailed = 0;
-        for(const fs::path& filePath : fListDcmFiles(dirPath)) {
-            std::string strError;
-            if(fSetDicomTags(filePath, vecTags, mapCreators, strError)) {
-                intDone++;
-            } else {
-                intFailed++;
-                fWriteLog(strPUID + " RECV  package.conf tags not set in " + filePath.filename().string() + ": " + strError, "/var/log/primal/primal.log");
-            }
+        const std::vector<fs::path> vecFiles = fListDcmFiles(dirPath);
+        const std::map<fs::path, std::string> mapFailed = fSetDicomTags(vecFiles, vecTags, mapCreators);
+        for(const auto& failed : mapFailed) {
+            fWriteLog(strPUID + " RECV  package.conf tags not set in " + failed.first.filename().string() + ": " + failed.second, "/var/log/primal/primal.log");
         }
+        const int intFailed = static_cast<int>(mapFailed.size()), intDone = static_cast<int>(vecFiles.size()) - intFailed;
         fWriteLog(strPUID + " RECV  package.conf [replace.create] set " + strTagList + " in " + std::to_string(intDone) + " image(s)"
                   + (intFailed ? ", failed in " + std::to_string(intFailed) : "") + ".", "/var/log/primal/primal.log");
         //The database was recorded from the images as received: record them again, so it matches.
@@ -5291,11 +6256,11 @@ static void fReprocessRequests(MYSQL* mconnect) {
 
 //The VRs an edit may set: text, and the binary numbers (given as text, as dcmdump shows them).  UIDs,
 //sequences, attribute tags and the other binary VRs (OB, OW, UN and so on) can't be edited.
-static bool fEditableVR(DcmEVR evr) {
-    switch(evr) {
-        case EVR_AE: case EVR_AS: case EVR_CS: case EVR_DA: case EVR_DS: case EVR_DT: case EVR_IS: case EVR_LO:
-        case EVR_LT: case EVR_PN: case EVR_SH: case EVR_ST: case EVR_TM: case EVR_UC: case EVR_UR: case EVR_UT:
-        case EVR_US: case EVR_SS: case EVR_UL: case EVR_SL: case EVR_FL: case EVR_FD:
+static bool fEditableVR(VRCode vr) {
+    switch(vr) {
+        case VR_AE: case VR_AS: case VR_CS: case VR_DA: case VR_DS: case VR_DT: case VR_IS: case VR_LO:
+        case VR_LT: case VR_PN: case VR_SH: case VR_ST: case VR_TM: case VR_UC: case VR_UR: case VR_UT:
+        case VR_US: case VR_SS: case VR_UL: case VR_SL: case VR_FL: case VR_FD:
             return true;
         default:
             return false;
@@ -5305,23 +6270,37 @@ static bool fEditableVR(DcmEVR evr) {
 //A tag an edit may change, "gggg,eeee": a standard (even group) element of the data set, not a group
 //length, not the file meta header (group 0002) and not Specific Character Set, whose VR in the DICOM
 //dictionary is one fEditableVR allows.  Gives its key and VR, or returns false with the reason.
-static bool fTagEditTag(const std::string& strTag, DcmTagKey& key, DcmEVR& evr, std::string& strWhy) {
+static bool fTagEditTag(const std::string& strTag, TagKey& key, VRCode& vr, std::string& strWhy) {
     if(!fParseTagKey(strTag, key)) {
         strWhy = strTag + " isn't a tag (gggg,eeee)";
         return false;
     }
-    if(key.getGroup() % 2 == 1) {
+    if(key.intGroup % 2 == 1) {
         strWhy = strTag + " is a private tag, which can't be edited";
         return false;
     }
-    if(key.getGroup() <= 0x0002 || key.getElement() == 0x0000 || key == DCM_SpecificCharacterSet) {
+    if(key.intGroup <= 0x0002 || key.intElement == 0x0000 || key == TAG_SpecificCharacterSet) {
         strWhy = strTag + " can't be edited";
         return false;
     }
-    DcmTag tag(key);
-    evr = tag.getEVR();
-    if(!fEditableVR(evr)) {
-        strWhy = strTag + " (" + std::string(tag.getTagName()) + ", VR " + std::string(DcmVR(evr).getVRName()) + ") can't be edited";
+    //Tags whose VR is US or SS, depending on the image's Pixel Representation (PS3.6), aren't edited.
+    static const std::set<TagKey> setEither = {
+        {0x0018, 0x9810}, {0x0022, 0x1452}, {0x0028, 0x0071}, {0x0028, 0x0104}, {0x0028, 0x0105}, {0x0028, 0x0106}, {0x0028, 0x0107}, {0x0028, 0x0108},
+        {0x0028, 0x0109}, {0x0028, 0x0110}, {0x0028, 0x0111}, {0x0028, 0x0120}, {0x0028, 0x0121}, {0x0028, 0x1100}, {0x0028, 0x1101}, {0x0028, 0x1102},
+        {0x0028, 0x1103}, {0x0028, 0x1111}, {0x0028, 0x1112}, {0x0028, 0x1113}, {0x0028, 0x1200}, {0x0028, 0x3002}, {0x0028, 0x3006}, {0x0040, 0x9211},
+        {0x0040, 0x9216}, {0x0060, 0x3004}, {0x0060, 0x3006} };
+    if(setEither.count(key)) {
+        strWhy = strTag + " (VR US or SS) can't be edited";
+        return false;
+    }
+    try {
+        vr = fLookupVR(key);
+    } catch(const std::exception& e) {
+        strWhy = strTag + " can't be looked up: " + e.what();
+        return false;
+    }
+    if(!fEditableVR(vr)) {
+        strWhy = strTag + " (VR " + fVRName(vr) + ") can't be edited";
         return false;
     }
     return true;
@@ -5329,8 +6308,8 @@ static bool fTagEditTag(const std::string& strTag, DcmTagKey& key, DcmEVR& evr, 
 
 //Whether a value suits a VR (DICOM PS3.5 6.2), the same checks tagedit.php makes.  An empty value is
 //allowed (it clears the element).  Values of a VR that allows several are separated by \.
-static bool fTagEditValue(DcmEVR evr, const std::string& strValue, std::string& strWhy) {
-    const std::string strVR = DcmVR(evr).getVRName();
+static bool fTagEditValue(VRCode vr, const std::string& strValue, std::string& strWhy) {
+    const std::string strVR = fVRName(vr);
     auto chars = [](const std::string& s) {
         std::size_t n = 0;
         for(unsigned char c : s) {
@@ -5412,10 +6391,10 @@ static bool fTagEditValue(DcmEVR evr, const std::string& strValue, std::string& 
         return pEnd != nullptr && *pEnd == '\0' && std::isfinite(dbl);
     };
 
-    const bool bText = (evr == EVR_LT || evr == EVR_ST || evr == EVR_UT);   //Line breaks allowed; one value.
-    const bool bSingle = bText || evr == EVR_UR;
+    const bool bText = (vr == VR_LT || vr == VR_ST || vr == VR_UT);   //Line breaks allowed; one value.
+    const bool bSingle = bText || vr == VR_UR;
     //Characters other than plain ASCII: only in the VRs that may use the Specific Character Set.
-    const bool bNonAscii = (evr == EVR_LO || evr == EVR_SH || evr == EVR_PN || evr == EVR_UC || bText);
+    const bool bNonAscii = (vr == VR_LO || vr == VR_SH || vr == VR_PN || vr == VR_UC || bText);
     for(unsigned char c : strValue) {
         if(c >= 0x80 && !bNonAscii) {
             strWhy = "a " + strVR + " value may only have plain ASCII characters";
@@ -5437,7 +6416,7 @@ static bool fTagEditValue(DcmEVR evr, const std::string& strValue, std::string& 
         }
         vecValues.push_back(strValue.substr(intStart));
     }
-    const bool bBinary = (evr == EVR_US || evr == EVR_SS || evr == EVR_UL || evr == EVR_SL || evr == EVR_FL || evr == EVR_FD);
+    const bool bBinary = (vr == VR_US || vr == VR_SS || vr == VR_UL || vr == VR_SL || vr == VR_FL || vr == VR_FD);
     for(const std::string& v : vecValues) {
         if(trimmed(v).empty()) {
             //Empty (or only spaces) is allowed, but one of several binary numbers must be a number.
@@ -5450,21 +6429,21 @@ static bool fTagEditValue(DcmEVR evr, const std::string& strValue, std::string& 
         std::string t = trimmed(v);
         bool bOK = true;
         std::string strRule;
-        switch(evr) {
-            case EVR_AE: bOK = chars(v) <= 16; strRule = "at most 16 characters"; break;
-            case EVR_AS:
+        switch(vr) {
+            case VR_AE: bOK = chars(v) <= 16; strRule = "at most 16 characters"; break;
+            case VR_AS:
                 bOK = t.size() == 4 && digits(t, 0, 3) && std::string("DWMY").find(t[3]) != std::string::npos;
                 strRule = "nnnD, nnnW, nnnM or nnnY (an age)";
                 break;
-            case EVR_CS:
+            case VR_CS:
                 bOK = chars(v) <= 16 && v.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _") == std::string::npos;
                 strRule = "at most 16 characters: capital letters, digits, space and _";
                 break;
-            case EVR_DA:
+            case VR_DA:
                 bOK = t.size() == 8 && digits(t, 0, 8) && validDate(num(t, 0, 4), num(t, 4, 2), num(t, 6, 2));
                 strRule = "a date, YYYYMMDD";
                 break;
-            case EVR_DT: {
+            case VR_DT: {
                 std::size_t intEnd = t.size();
                 std::size_t intZone = t.find_first_of("+-");
                 if(intZone != std::string::npos) {
@@ -5484,18 +6463,18 @@ static bool fTagEditValue(DcmEVR evr, const std::string& strValue, std::string& 
                 strRule = "a date and time, YYYYMMDDHHMMSS.FFFFFF&ZZXX (the later parts optional)";
                 break;
             }
-            case EVR_DS: bOK = chars(v) <= 16 && decimal(v); strRule = "a decimal number of at most 16 characters"; break;
-            case EVR_IS: bOK = chars(v) <= 12 && integer(v, -2147483648LL, 2147483647LL); strRule = "a whole number of at most 12 characters"; break;
-            case EVR_LO: bOK = chars(v) <= 64; strRule = "at most 64 characters"; break;
-            case EVR_SH: bOK = chars(v) <= 16; strRule = "at most 16 characters"; break;
-            case EVR_ST: bOK = chars(v) <= 1024; strRule = "at most 1024 characters"; break;
-            case EVR_LT: bOK = chars(v) <= 10240; strRule = "at most 10240 characters"; break;
-            case EVR_UT: case EVR_UC: bOK = chars(v) <= 1000000; strRule = "at most 1000000 characters"; break;
-            case EVR_UR:
+            case VR_DS: bOK = chars(v) <= 16 && decimal(v); strRule = "a decimal number of at most 16 characters"; break;
+            case VR_IS: bOK = chars(v) <= 12 && integer(v, -2147483648LL, 2147483647LL); strRule = "a whole number of at most 12 characters"; break;
+            case VR_LO: bOK = chars(v) <= 64; strRule = "at most 64 characters"; break;
+            case VR_SH: bOK = chars(v) <= 16; strRule = "at most 16 characters"; break;
+            case VR_ST: bOK = chars(v) <= 1024; strRule = "at most 1024 characters"; break;
+            case VR_LT: bOK = chars(v) <= 10240; strRule = "at most 10240 characters"; break;
+            case VR_UT: case VR_UC: bOK = chars(v) <= 1000000; strRule = "at most 1000000 characters"; break;
+            case VR_UR:
                 bOK = v.size() <= 1000000 && v.find_first_of(" \\") == std::string::npos;
                 strRule = "a URI, without spaces";
                 break;
-            case EVR_PN: {
+            case VR_PN: {
                 int intGroups = 0;
                 std::size_t intStart = 0;
                 while(bOK) {
@@ -5511,12 +6490,12 @@ static bool fTagEditValue(DcmEVR evr, const std::string& strValue, std::string& 
                 strRule = "a name: at most 5 parts separated by ^ (Family^Given^Middle^Prefix^Suffix), up to 64 characters";
                 break;
             }
-            case EVR_TM: bOK = validTime(t, 0, t.size()); strRule = "a time, HHMMSS.FFFFFF (the later parts optional)"; break;
-            case EVR_US: bOK = integer(v, 0, 65535); strRule = "a whole number from 0 to 65535"; break;
-            case EVR_SS: bOK = integer(v, -32768, 32767); strRule = "a whole number from -32768 to 32767"; break;
-            case EVR_UL: bOK = integer(v, 0, 4294967295LL); strRule = "a whole number from 0 to 4294967295"; break;
-            case EVR_SL: bOK = integer(v, -2147483648LL, 2147483647LL); strRule = "a whole number from -2147483648 to 2147483647"; break;
-            case EVR_FL: case EVR_FD: bOK = decimal(v); strRule = "a number"; break;
+            case VR_TM: bOK = validTime(t, 0, t.size()); strRule = "a time, HHMMSS.FFFFFF (the later parts optional)"; break;
+            case VR_US: bOK = integer(v, 0, 65535); strRule = "a whole number from 0 to 65535"; break;
+            case VR_SS: bOK = integer(v, -32768, 32767); strRule = "a whole number from -32768 to 32767"; break;
+            case VR_UL: bOK = integer(v, 0, 4294967295LL); strRule = "a whole number from 0 to 4294967295"; break;
+            case VR_SL: bOK = integer(v, -2147483648LL, 2147483647LL); strRule = "a whole number from -2147483648 to 2147483647"; break;
+            case VR_FL: case VR_FD: bOK = decimal(v); strRule = "a number"; break;
             default: bOK = false; strRule = "an editable VR"; break;
         }
         if(!bOK) {
@@ -5686,14 +6665,18 @@ static bool fRecordEditCopy(MYSQL* mconnect, const std::string& strPUID, std::st
     }
     DcmInfo d;
     std::map<std::string, DcmInfo> mapSeries;
+    std::vector<fs::path> vecPaths;
     for(const auto& vecRow : vecFiles) {
-        DcmInfo info;
-        if(!fReadDcmInfo(vecRow[1], info, strWhy)) {
-            strWhy = vecRow[1] + ": " + strWhy;
+        vecPaths.push_back(vecRow[1]);
+    }
+    const std::vector<DcmInfoResult> vecInfos = fReadDcmInfos(vecPaths);
+    for(std::size_t i = 0; i < vecFiles.size(); i++) {
+        if(!vecInfos[i].bOK) {
+            strWhy = vecFiles[i][1] + ": " + vecInfos[i].strError;
             return false;
         }
-        mapSeries[vecRow[0]] = info;
-        d = info;
+        mapSeries[vecFiles[i][0]] = vecInfos[i].info;
+        d = vecInfos[i].info;
     }
     std::string strOrg = d.strAccn.size() > 3 ? d.strAccn.substr(d.strAccn.size() - 3) : d.strAccn;
     if(strOrg.empty()) {
@@ -5859,39 +6842,14 @@ static std::string fAnonOptionsText(const AnonOptions& opt) {
            + " patient=" + (opt.bKeepPatient ? "keep" : "remove") + " descriptions=" + (opt.bCleanDesc ? "clean" : "remove");
 }
 
-//Random numbers from the system (getrandom on Linux), so the random values can't be worked out.
-static uint32_t fAnonRand() {
-    thread_local std::random_device rd;
-    return static_cast<uint32_t>(rd());
-}
-
 //n random capital letters and digits (no 0, 1, I or O).
 static std::string fAnonRandomText(int intChars) {
     static const char* pChars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     std::string str;
     for(int i = 0; i < intChars; i++) {
-        str += pChars[fAnonRand() % 32];
+        str += pChars[fRand() % 32];
     }
     return str;
-}
-
-//A new UID: 2.25 and 128 random bits as a decimal number (ISO/IEC 9834-8, as DICOM PS3.5 B.2 allows).
-static std::string fAnonNewUID() {
-    uint32_t w[4] = { fAnonRand(), fAnonRand(), fAnonRand(), fAnonRand() };   //w[0] is the most significant.
-    std::string strDigits;
-    bool bZero = false;
-    while(!bZero) {
-        uint64_t intRem = 0;
-        bZero = true;
-        for(uint32_t& x : w) {
-            const uint64_t intCur = (intRem << 32) | x;
-            x = static_cast<uint32_t>(intCur / 10);
-            intRem = intCur % 10;
-            bZero = bZero && x == 0;
-        }
-        strDigits.insert(strDigits.begin(), static_cast<char>('0' + intRem));
-    }
-    return "2.25." + strDigits;
 }
 
 //Days since 1970-01-01 and back (H. Hinnant's civil calendar algorithms).
@@ -5967,7 +6925,7 @@ static std::string fAnonEachValue(const std::string& strValue, const std::functi
 //observers, anywhere in the file), the patient ID and other IDs, the accession number, and the birth date
 //(as YYYYMMDD, YYYY-MM-DD, MM/DD/YYYY and MM-DD-YYYY).  One-letter parts (initials) and fAnonCommonWord
 //words are left out.
-static void fAnonCollect(DcmItem* pItem, std::set<std::string>& setWords) {
+static void fAnonCollect(const std::vector<DcmElem>& vecData, std::set<std::string>& setWords) {
     auto add = [&](std::string strWord) {
         trim(strWord);
         std::transform(strWord.begin(), strWord.end(), strWord.begin(), [](unsigned char c) { return std::toupper(c); });
@@ -5975,32 +6933,22 @@ static void fAnonCollect(DcmItem* pItem, std::set<std::string>& setWords) {
             setWords.insert(strWord);
         }
     };
-    for(unsigned long i = 0; i < pItem->card(); i++) {
-        DcmElement* pElem = pItem->getElement(i);
-        if(pElem == nullptr) {
-            continue;
-        }
-        const DcmTagKey key = pElem->getTag();
-        const DcmEVR evr = pElem->ident();
-        if(evr == EVR_SQ) {
-            DcmSequenceOfItems* pSeq = static_cast<DcmSequenceOfItems*>(pElem);
-            for(unsigned long j = 0; j < pSeq->card(); j++) {
-                fAnonCollect(pSeq->getItem(j), setWords);
+    for(const DcmElem& elem : vecData) {
+        const TagKey& key = elem.key;
+        if(elem.vr == VR_SQ) {
+            for(const auto& vecItem : elem.vecItems) {
+                fAnonCollect(vecItem, setWords);
             }
             continue;
         }
-        const bool bName = (evr == EVR_PN);
-        const bool bID = (key == DCM_PatientID || key == DcmTagKey(0x0010, 0x1000) || key == DCM_AccessionNumber || key == DcmTagKey(0x0040, 0x1001)
-                          || key == DcmTagKey(0x0020, 0x0010) || key == DcmTagKey(0x0040, 0x2016) || key == DcmTagKey(0x0040, 0x2017));
-        const bool bBirth = (key == DCM_PatientBirthDate);
-        if(!bName && !bID && !bBirth) {
+        const bool bName = (elem.vr == VR_PN);
+        const bool bID = (key == TAG_PatientID || key == TagKey(0x0010, 0x1000) || key == TAG_AccessionNumber || key == TagKey(0x0040, 0x1001)
+                          || key == TagKey(0x0020, 0x0010) || key == TagKey(0x0040, 0x2016) || key == TagKey(0x0040, 0x2017));
+        const bool bBirth = (key == TAG_PatientBirthDate);
+        if((!bName && !bID && !bBirth) || elem.strValue.empty()) {
             continue;
         }
-        OFString ofsValue;
-        if(pElem->getOFStringArray(ofsValue).bad() || ofsValue.empty()) {
-            continue;
-        }
-        const std::string strValue = ofsValue.c_str();
+        const std::string& strValue = elem.strValue;
         if(bName) {
             //Each part: split at the PN separators and spaces.
             std::string strPart;
@@ -6066,8 +7014,8 @@ static std::string fAnonCleanText(const std::string& strText, const std::set<std
 
 //What the basic profile does to an element by its tag: 'X' remove it, 'Z' empty it, 'C' clean it
 //(descriptions=clean), 0 none of those (it is then treated by its VR in fAnonItem).
-static char fAnonTagAction(const DcmTagKey& key, const AnonOptions& opt) {
-    typedef std::pair<Uint16, Uint16> Tag;
+static char fAnonTagAction(const TagKey& key, const AnonOptions& opt) {
+    typedef std::pair<uint16_t, uint16_t> Tag;
     static const std::set<Tag> setRemove = {
         //General study, equipment, physicians, operators, institution.
         {0x0008, 0x0080}, {0x0008, 0x0081}, {0x0008, 0x0082}, {0x0008, 0x0092}, {0x0008, 0x0094}, {0x0008, 0x0096}, {0x0008, 0x009D},
@@ -6107,7 +7055,7 @@ static char fAnonTagAction(const DcmTagKey& key, const AnonOptions& opt) {
     static const std::set<Tag> setPatient = { {0x0010, 0x0040}, {0x0010, 0x1010}, {0x0010, 0x1020}, {0x0010, 0x1030} };
     static const std::set<Tag> setDesc = {
         {0x0008, 0x1030}, {0x0008, 0x103E}, {0x0018, 0x1030}, {0x0032, 0x1060}, {0x0040, 0x0007}, {0x0040, 0x0254} };
-    const Tag tag(key.getGroup(), key.getElement());
+    const Tag tag(key.intGroup, key.intElement);
     if(opt.bKeepPatient && setPatient.count(tag)) {
         return 0;
     }
@@ -6121,11 +7069,11 @@ static char fAnonTagAction(const DcmTagKey& key, const AnonOptions& opt) {
 }
 
 //UIDs that name a kind of thing (SOP classes, transfer syntaxes, coding schemes), not an instance: kept.
-static bool fAnonKeepUID(const DcmTagKey& key) {
-    static const std::set<std::pair<Uint16, Uint16>> setKeep = {
+static bool fAnonKeepUID(const TagKey& key) {
+    static const std::set<std::pair<uint16_t, uint16_t>> setKeep = {
         {0x0002, 0x0002}, {0x0002, 0x0010}, {0x0002, 0x0012}, {0x0004, 0x1510}, {0x0004, 0x1512}, {0x0008, 0x0016}, {0x0008, 0x001A},
         {0x0008, 0x001B}, {0x0008, 0x0062}, {0x0008, 0x010C}, {0x0008, 0x1150}, {0x0400, 0x0010}, {0x0400, 0x0015} };
-    return setKeep.count({key.getGroup(), key.getElement()}) > 0;
+    return setKeep.count({key.intGroup, key.intElement}) > 0;
 }
 
 //A value's parts (split at \), each changed by fn, joined again.
@@ -6147,91 +7095,76 @@ static std::string fAnonEachValue(const std::string& strValue, const std::functi
     return strOut;
 }
 
-//Anonymize one data set or sequence item, and every item of its sequences.
-static void fAnonItem(DcmItem* pItem, AnonState& st) {
-    for(unsigned long i = pItem->card(); i-- > 0;) {
-        DcmElement* pElem = pItem->getElement(i);
-        if(pElem == nullptr) {
-            continue;
-        }
-        const DcmTagKey key = pElem->getTag();
-        const Uint16 intGroup = key.getGroup();
-        const DcmEVR evr = pElem->ident();
+//A UID's replacement in the copy: the same new one for the same old one.  A DICOM-defined UID (a class, a
+//well-known frame of reference) is kept.
+static std::string fAnonUID(AnonState& st, const std::string& strUID) {
+    if(strUID.empty() || strUID.rfind("1.2.840.10008.", 0) == 0) {
+        return strUID;
+    }
+    auto it = st.mapUIDs.find(strUID);
+    if(it == st.mapUIDs.end()) {
+        it = st.mapUIDs.emplace(strUID, fNewUID()).first;
+    }
+    return it->second;
+}
+
+//Anonymize one data set or sequence item (at strPath), and every item of its sequences: adds what dcmodify is to
+//do to change, with dictionary lines for the private sequences it has to reach into.
+static void fAnonItem(const std::vector<DcmElem>& vecData, const std::string& strPath, AnonState& st, DcmChange& change) {
+    for(const DcmElem& elem : vecData) {
+        const TagKey& key = elem.key;
+        const std::string strElem = strPath + key.toString();
+        auto set = [&](const std::string& strValue) { change.vecOps.emplace_back("-m", strElem + "=" + strValue); };
         char chAction = 0;
-        if(intGroup & 1) {
+        if(key.isPrivate()) {
             chAction = st.opt.bKeepPrivate ? 0 : 'X';           //Private.
-        } else if((intGroup & 0xFF00) == 0x5000 || (intGroup & 0xFF00) == 0x6000) {
+        } else if((key.intGroup & 0xFF00) == 0x5000 || (key.intGroup & 0xFF00) == 0x6000) {
             chAction = 'X';                                     //Curves and overlays.
         } else {
             chAction = fAnonTagAction(key, st.opt);
         }
         if(chAction == 'X') {
-            delete pItem->remove(i);
-            continue;
-        }
-        if(chAction == 'Z') {
-            pElem->clear();
-            continue;
-        }
-        if(chAction == 'C') {
-            OFString ofsValue;
-            if(pElem->getOFStringArray(ofsValue).good() && !ofsValue.empty()) {
-                const std::string strNew = fAnonEachValue(ofsValue.c_str(), [&](const std::string& strOne) { return fAnonCleanText(strOne, st.setWords); });
-                if(strNew != ofsValue.c_str()) {
-                    pElem->putString(strNew.c_str());
-                    st.intCleaned++;
-                }
+            change.vecOps.emplace_back("-e", strElem);
+        } else if(chAction == 'Z') {
+            set("");
+        } else if(chAction == 'C') {
+            const std::string strNew = fAnonEachValue(elem.strValue, [&](const std::string& strOne) { return fAnonCleanText(strOne, st.setWords); });
+            if(!elem.strValue.empty() && strNew != elem.strValue) {
+                set(strNew);
+                st.intCleaned++;
             }
-            continue;
-        }
-        if(key == DCM_PatientName) {
-            pElem->putString(st.strName.c_str());
-        } else if(key == DCM_PatientID) {
-            pElem->putString(st.strID.c_str());
-        } else if(evr == EVR_SQ) {
-            DcmSequenceOfItems* pSeq = static_cast<DcmSequenceOfItems*>(pElem);
-            for(unsigned long j = 0; j < pSeq->card(); j++) {
-                fAnonItem(pSeq->getItem(j), st);
+        } else if(key == TAG_PatientName) {
+            set(st.strName);
+        } else if(key == TAG_PatientID) {
+            set(st.strID);
+        } else if(elem.vr == VR_SQ) {
+            const std::size_t intBefore = change.vecOps.size();
+            for(std::size_t i = 0; i < elem.vecItems.size(); i++) {
+                fAnonItem(elem.vecItems[i], strElem + "[" + std::to_string(i) + "].", st, change);
             }
-        } else if(evr == EVR_PN) {
-            pElem->clear();
-        } else if(evr == EVR_UI) {
-            if(fAnonKeepUID(key)) {
-                continue;
+            if(key.isPrivate() && change.vecOps.size() > intBefore) {
+                fAddDictLines(vecData, key, VR_SQ, change.setDict);
             }
-            OFString ofsValue;
-            if(pElem->getOFStringArray(ofsValue).bad() || ofsValue.empty()) {
-                continue;
+        } else if(elem.vr == VR_PN) {
+            set("");
+        } else if(elem.vr == VR_UI) {
+            if(!fAnonKeepUID(key) && !elem.strValue.empty()) {
+                set(fAnonEachValue(elem.strValue, [&](const std::string& strUID) { return fAnonUID(st, strUID); }));
             }
-            const std::string strNew = fAnonEachValue(ofsValue.c_str(), [&](const std::string& strUID) -> std::string {
-                if(strUID.empty() || strUID.rfind("1.2.840.10008.", 0) == 0) {
-                    return strUID;      //A DICOM-defined UID (a class, a well-known frame of reference).
-                }
-                auto it = st.mapUIDs.find(strUID);
-                if(it == st.mapUIDs.end()) {
-                    it = st.mapUIDs.emplace(strUID, fAnonNewUID()).first;
-                }
-                return it->second;
-            });
-            pElem->putString(strNew.c_str());
-        } else if(evr == EVR_DA || evr == EVR_DT || evr == EVR_TM) {
+        } else if(elem.vr == VR_DA || elem.vr == VR_DT || elem.vr == VR_TM) {
             if(st.opt.intDates == 0) {
-                pElem->clear();
-            } else if(st.opt.intDates == 2 && evr != EVR_TM) {
-                OFString ofsValue;
-                if(pElem->getOFStringArray(ofsValue).bad() || ofsValue.empty()) {
-                    continue;
-                }
-                const std::string strNew = fAnonEachValue(ofsValue.c_str(), [&](const std::string& strDate) { return fAnonShiftDate(strDate, st.lngShift); });
-                pElem->putString(strNew.c_str());
+                set("");
+            } else if(st.opt.intDates == 2 && elem.vr != VR_TM && !elem.strValue.empty()) {
+                set(fAnonEachValue(elem.strValue, [&](const std::string& strDate) { return fAnonShiftDate(strDate, st.lngShift); }));
             }
         }
     }
 }
 
 //Say in the data set that, and how, it was anonymized.
-static void fAnonMark(DcmDataset* pDataset, const AnonOptions& opt) {
-    pDataset->putAndInsertString(DcmTagKey(0x0012, 0x0062), "YES");      //Patient Identity Removed.
+static void fAnonMark(const std::vector<DcmElem>& vecData, const AnonOptions& opt, DcmChange& change) {
+    auto put = [&](const std::string& strPath, const std::string& strValue) { change.vecOps.emplace_back("-i", strPath + "=" + strValue); };
+    put(TAG_PatientIdentityRemoved.toString(), "YES");
     std::string strMethod = "PRIMAL " + strVersionNum + " basic profile";
     strMethod += std::string("\\dates ") + (opt.intDates == 1 ? "kept" : opt.intDates == 2 ? "shifted" : "removed");
     strMethod += std::string("\\private ") + (opt.bKeepPrivate ? "kept" : "removed");
@@ -6241,9 +7174,11 @@ static void fAnonMark(DcmDataset* pDataset, const AnonOptions& opt) {
     if(opt.bCleanDesc) {
         strMethod += "\\descriptions cleaned";
     }
-    pDataset->putAndInsertString(DcmTagKey(0x0012, 0x0063), strMethod.c_str());   //De-identification Method.
-    const DcmTagKey keyCodes(0x0012, 0x0064);                                      //De-identification Method Code Sequence.
-    delete pDataset->remove(keyCodes);
+    put(TAG_DeidentificationMethod.toString(), strMethod);
+    const std::string strCodes = TAG_DeidentificationMethodCodeSequence.toString();
+    if(fFindElem(vecData, TAG_DeidentificationMethodCodeSequence)) {
+        change.vecOps.emplace_back("-e", strCodes);
+    }
     std::vector<std::pair<const char*, const char*>> vecCodes = { {"113100", "Basic Application Confidentiality Profile"} };
     if(opt.intDates == 1) {
         vecCodes.push_back({"113106", "Retain Longitudinal Temporal Information Full Dates Option"});
@@ -6256,25 +7191,23 @@ static void fAnonMark(DcmDataset* pDataset, const AnonOptions& opt) {
     if(opt.bCleanDesc) {
         vecCodes.push_back({"113105", "Clean Descriptors Option"});
     }
-    for(const auto& code : vecCodes) {
-        DcmItem* pCode = nullptr;
-        if(pDataset->findOrCreateSequenceItem(DcmTag(keyCodes), pCode, -2).good() && pCode) {
-            pCode->putAndInsertString(DCM_CodeValue, code.first);
-            pCode->putAndInsertString(DCM_CodingSchemeDesignator, "DCM");
-            pCode->putAndInsertString(DCM_CodeMeaning, code.second);
-        }
+    for(std::size_t i = 0; i < vecCodes.size(); i++) {
+        const std::string strItem = strCodes + "[" + std::to_string(i) + "].";
+        put(strItem + TAG_CodeValue.toString(), vecCodes[i].first);
+        put(strItem + TAG_CodingSchemeDesignator.toString(), "DCM");
+        put(strItem + TAG_CodeMeaning.toString(), vecCodes[i].second);
     }
-    pDataset->putAndInsertString(DcmTagKey(0x0028, 0x0303), opt.intDates == 1 ? "UNMODIFIED" : opt.intDates == 2 ? "MODIFIED" : "REMOVED");
+    put(TAG_LongitudinalTemporalInformationModified.toString(), opt.intDates == 1 ? "UNMODIFIED" : opt.intDates == 2 ? "MODIFIED" : "REMOVED");
 }
 
 //Why an image may have patient details burned into its pixels, or "".
-static std::string fAnonBurnedIn(DcmDataset* pDataset) {
+static std::string fAnonBurnedIn(const std::vector<DcmElem>& vecData) {
     std::string strModality, strClass, strBurned, strConversion, strType;
-    fGetDcmValue(pDataset, DCM_Modality, strModality);
-    fGetDcmValue(pDataset, DCM_SOPClassUID, strClass);
-    fGetDcmValue(pDataset, DcmTagKey(0x0028, 0x0301), strBurned);
-    fGetDcmValue(pDataset, DCM_ConversionType, strConversion);
-    fGetDcmValue(pDataset, DCM_ImageType, strType);
+    fGetDcmValue(vecData, TAG_Modality, strModality);
+    fGetDcmValue(vecData, TAG_SOPClassUID, strClass);
+    fGetDcmValue(vecData, TAG_BurnedInAnnotation, strBurned);
+    fGetDcmValue(vecData, TAG_ConversionType, strConversion);
+    fGetDcmValue(vecData, TAG_ImageType, strType);
     trim(strModality);
     trim(strClass);
     trim(strBurned);
@@ -6353,72 +7286,76 @@ static std::string fMakeAnonCopy(MYSQL* mconnect, const std::string& strOld, con
     st.opt = opt;
     st.strName = "ANON^" + fAnonRandomText(8);
     st.strID = "ANON" + fAnonRandomText(12);
-    st.lngShift = 30 + static_cast<long>(fAnonRand() % 3621);     //30 days to about 10 years.
+    st.lngShift = 30 + static_cast<long>(fRand() % 3621);     //30 days to about 10 years.
     struct NewImage {
         std::string strFile, strSOP, strSeries, strStudy, strXfer, strModality, strSeriesDesc;
     };
     std::vector<NewImage> vecNew;
     std::map<std::string, int> mapFlags;
     try {
-        //descriptions=clean: the names and IDs of the whole study, gathered first, so a description is
-        //cleaned of a name that appears only in another file.
-        if(opt.bCleanDesc) {
-            for(const fs::path& filePath : vecFiles) {
-                DcmFileFormat fileFormat;
-                if(!fLoadDcmFile(filePath, fileFormat, strWhy)) {
-                    throw std::runtime_error(filePath.filename().string() + ": " + strWhy);
-                }
-                fAnonCollect(fileFormat.getDataset(), st.setWords);
+        std::vector<DcmDoc> vecDocs = fReadDcmFiles(vecFiles);
+        for(std::size_t i = 0; i < vecFiles.size(); i++) {
+            if(!vecDocs[i].bOK) {
+                throw std::runtime_error(vecFiles[i].filename().string() + ": " + vecDocs[i].strError);
+            }
+            //descriptions=clean: the names and IDs of the whole study, gathered first, so a description is
+            //cleaned of a name that appears only in another file.
+            if(opt.bCleanDesc) {
+                fAnonCollect(vecDocs[i].vecData, st.setWords);
             }
         }
+        const TempFolder temp;
         fs::create_directory(tmpDir);
-        for(const fs::path& filePath : vecFiles) {
-            const std::string strName = filePath.filename().string();
-            DcmFileFormat fileFormat;
-            if(!fLoadDcmFile(filePath, fileFormat, strWhy)) {
-                throw std::runtime_error(strName + ": " + strWhy);
-            }
-            DcmDataset* pDataset = fileFormat.getDataset();
-            OFCondition cond = pDataset->loadAllDataIntoMemory();
-            if(cond.bad()) {
-                throw std::runtime_error(strName + ": cannot read the whole file: " + cond.text());
-            }
-            const std::string strBurned = fAnonBurnedIn(pDataset);
+        std::vector<fs::path> vecNewPaths;
+        for(std::size_t i = 0; i < vecFiles.size(); i++) {
+            const std::string strName = vecFiles[i].filename().string();
+            const DcmDoc& doc = vecDocs[i];
+            const std::string strBurned = fAnonBurnedIn(doc.vecData);
             if(!strBurned.empty()) {
                 mapFlags[strBurned]++;
             }
-            fAnonItem(pDataset, st);
-            fAnonMark(pDataset, opt);
             NewImage img;
-            fGetDcmValue(pDataset, DCM_SOPInstanceUID, img.strSOP);
-            fGetDcmValue(pDataset, DCM_SeriesInstanceUID, img.strSeries);
-            fGetDcmValue(pDataset, DCM_StudyInstanceUID, img.strStudy);
-            fGetDcmValue(pDataset, DCM_Modality, img.strModality);
-            fGetDcmValue(pDataset, DCM_SeriesDescription, img.strSeriesDesc);
+            fGetDcmValue(doc.vecData, TAG_SOPInstanceUID, img.strSOP);
+            fGetDcmValue(doc.vecData, TAG_StudyInstanceUID, img.strStudy);
             if(img.strSOP.empty() || img.strStudy.empty()) {
                 throw std::runtime_error(strName + " has no SOP Instance UID or Study Instance UID.");
             }
-            img.strXfer = DcmXfer(pDataset->getOriginalXfer()).getXferID();
-            //The meta header: the new SOP Instance UID, and nothing about who sent it.
-            DcmMetaInfo* pMeta = fileFormat.getMetaInfo();
-            if(pMeta) {
-                for(const DcmTagKey& key : { DcmTagKey(0x0002, 0x0016), DcmTagKey(0x0002, 0x0017), DcmTagKey(0x0002, 0x0018),
-                                             DcmTagKey(0x0002, 0x0100), DcmTagKey(0x0002, 0x0102) }) {
-                    delete pMeta->remove(key);
-                }
-                pMeta->putAndInsertString(DCM_MediaStorageSOPInstanceUID, img.strSOP.c_str());
-            }
+            DcmChange change;
+            change.vecOptions = { "-le", "-nrc" };
+            fAnonItem(doc.vecData, "", st, change);
+            fAnonMark(doc.vecData, opt, change);
+            img.strXfer = doc.strXfer;
+            img.strSOP = fAnonUID(st, img.strSOP);
             //The file name: storescp's modality prefix with the new SOP Instance UID (the old one was in it).
             std::string strPrefix = strName.substr(0, strName.find('.'));
             if(strPrefix.empty() || strPrefix.size() > 8 || !std::all_of(strPrefix.begin(), strPrefix.end(), [](unsigned char c) { return std::isalpha(c); })) {
                 strPrefix = "IM";
             }
             img.strFile = strPrefix + "." + img.strSOP + ".dcm";
-            cond = fileFormat.saveFile(OFFilename((tmpDir / img.strFile).c_str()), EXS_Unknown);
-            if(cond.bad()) {
-                throw std::runtime_error(strName + ": cannot save the anonymized file: " + cond.text());
+            //dcmconv writes the file with a new meta header, so nothing about who sent it; dcmodify does the rest.
+            const std::string strNewFile = (tmpDir / img.strFile).string();
+            std::string strOutput;
+            if(fRunCommand({ fDcmtk("dcmconv"), "-e", vecFiles[i].string(), strNewFile }, strOutput) != 0) {
+                throw std::runtime_error(strName + ": dcmconv failed: " + fDcmtkError(strOutput));
             }
+            if(!fDcmModify({ strNewFile }, change.vecOptions, change.vecOps, change.setDict, temp, strOutput, strWhy)) {
+                throw std::runtime_error(strName + ": " + strWhy);
+            }
+            vecNewPaths.push_back(strNewFile);
             vecNew.push_back(img);
+        }
+        //What the copy's rows say, from its files.
+        vecDocs = fReadDcmFiles(vecNewPaths, { TAG_SOPInstanceUID, TAG_SeriesInstanceUID, TAG_StudyInstanceUID, TAG_Modality, TAG_SeriesDescription });
+        for(std::size_t i = 0; i < vecNew.size(); i++) {
+            std::string strSOP;
+            fGetDcmValue(vecDocs[i].vecData, TAG_SOPInstanceUID, strSOP);
+            if(!vecDocs[i].bOK || strSOP != vecNew[i].strSOP) {
+                throw std::runtime_error(vecFiles[i].filename().string() + ": the anonymized file can't be read back.");
+            }
+            fGetDcmValue(vecDocs[i].vecData, TAG_SeriesInstanceUID, vecNew[i].strSeries);
+            fGetDcmValue(vecDocs[i].vecData, TAG_StudyInstanceUID, vecNew[i].strStudy);
+            fGetDcmValue(vecDocs[i].vecData, TAG_Modality, vecNew[i].strModality);
+            fGetDcmValue(vecDocs[i].vecData, TAG_SeriesDescription, vecNew[i].strSeriesDesc);
         }
         fs::rename(tmpDir, newDir);
     } catch(const std::exception& e) {
@@ -6598,8 +7535,8 @@ static void fTagEditRequests(MYSQL* mconnect) {
         struct Change {
             std::string strRowID, strTag, strSeries, strSOP, strValue, strOld;
             int intScope = 1;
-            DcmTagKey key;
-            DcmEVR evr = EVR_UNKNOWN;
+            TagKey key;
+            VRCode vr = VR_UNKNOWN;
             int intImages = 0;
             bool bNonAscii = false;
         };
@@ -6613,7 +7550,7 @@ static void fTagEditRequests(MYSQL* mconnect) {
             c.strSeries = vecRow[3];
             c.strSOP = vecRow[4];
             c.strValue = vecRow[5];
-            if(!fTagEditTag(c.strTag, c.key, c.evr, strWhy) || !fTagEditValue(c.evr, c.strValue, strWhy)) {
+            if(!fTagEditTag(c.strTag, c.key, c.vr, strWhy) || !fTagEditValue(c.vr, c.strValue, strWhy)) {
                 strWhy = c.strTag + ": " + strWhy;
                 break;
             }
@@ -6672,93 +7609,102 @@ static void fTagEditRequests(MYSQL* mconnect) {
             continue;
         }
 
-        //Change each file in memory and save it beside itself; swap them all in only when every one is saved.
-        std::vector<std::pair<fs::path, fs::path>> vecSaved;
+        //Change a copy of each file, beside it; swap them all in only when every one is made.
+        std::vector<DcmChange> vecSaved;
         std::error_code ec;
-        for(const auto& vecImage : vecImages) {
-            std::vector<Change*> vecHere;
-            for(Change& c : vecChange) {
-                if(c.intScope == 1 || (c.intScope == 2 && c.strSeries == vecImage[1]) || (c.intScope == 3 && c.strSOP == vecImage[2])) {
-                    vecHere.push_back(&c);
-                }
-            }
-            if(vecHere.empty()) {
-                continue;
-            }
-            const fs::path filePath = vecImage[0];
-            DcmFileFormat fileFormat;
-            if(!fLoadDcmFile(filePath, fileFormat, strWhy)) {
-                strWhy = filePath.filename().string() + ": " + strWhy;
-                break;
-            }
-            DcmDataset* pDataset = fileFormat.getDataset();
-            OFCondition cond = pDataset->loadAllDataIntoMemory();
-            if(cond.bad()) {
-                strWhy = filePath.filename().string() + ": cannot read the whole file: " + cond.text();
-                break;
-            }
-            std::string strCharset;
-            fGetDcmValue(pDataset, DCM_SpecificCharacterSet, strCharset);
-            for(Change* c : vecHere) {
-                if(c->bNonAscii && strCharset.find("ISO_IR 192") == std::string::npos) {
-                    strWhy = c->strTag + ": the value has characters other than plain ASCII, but " + filePath.filename().string()
-                             + " isn't in UTF-8 (its Specific Character Set is '" + strCharset + "').";
-                    break;
-                }
-                if(c->intImages == 0) {
-                    //The value before, from the first image changed, as UTF-8 (read from a second copy of the file).
-                    DcmFileFormat fileOld;
-                    std::string strIgnore;
-                    if(fLoadDcmFile(filePath, fileOld, strIgnore)) {
-                        fileOld.convertToUTF8();
-                        if(!fGetDcmValue(fileOld.getDataset(), c->key, c->strOld)) {
-                            c->strOld = "(not there)";
-                        }
-                        c->strOld = fValidUtf8(c->strOld);
+        try {
+            const TempFolder temp;
+            std::vector<fs::path> vecPaths;
+            std::vector<std::vector<Change*>> vecPathChanges;
+            for(const auto& vecImage : vecImages) {
+                std::vector<Change*> vecHere;
+                for(Change& c : vecChange) {
+                    if(c.intScope == 1 || (c.intScope == 2 && c.strSeries == vecImage[1]) || (c.intScope == 3 && c.strSOP == vecImage[2])) {
+                        vecHere.push_back(&c);
                     }
                 }
-                cond = pDataset->putAndInsertString(DcmTag(c->key), c->strValue.c_str(), OFTrue);
-                if(cond.bad()) {
-                    strWhy = c->strTag + ": cannot set it in " + filePath.filename().string() + ": " + cond.text();
+                if(!vecHere.empty()) {
+                    vecPaths.push_back(vecImage[0]);
+                    vecPathChanges.push_back(vecHere);
+                }
+            }
+            std::vector<TagKey> vecTags = { TAG_SpecificCharacterSet };
+            for(const Change& c : vecChange) {
+                vecTags.push_back(c.key);
+            }
+            const std::vector<DcmDoc> vecDocs = fReadDcmFiles(vecPaths, vecTags);
+            for(std::size_t i = 0; i < vecPaths.size() && strWhy.empty(); i++) {
+                const std::string strName = vecPaths[i].filename().string();
+                if(!vecDocs[i].bOK) {
+                    strWhy = strName + ": " + vecDocs[i].strError;
                     break;
                 }
-                c->intImages++;
+                std::string strCharset;
+                fGetDcmValue(vecDocs[i].vecData, TAG_SpecificCharacterSet, strCharset);
+                DcmChange change;
+                change.filePath = vecPaths[i];
+                change.vecOptions = { "-le", "-nrc" };
+                for(Change* c : vecPathChanges[i]) {
+                    if(c->bNonAscii && strCharset.find("ISO_IR 192") == std::string::npos) {
+                        strWhy = c->strTag + ": the value has characters other than plain ASCII, but " + strName
+                                 + " isn't in UTF-8 (its Specific Character Set is '" + strCharset + "').";
+                        break;
+                    }
+                    if(c->intImages == 0) {
+                        //The value before, from the first image changed, as UTF-8.
+                        const DcmDoc docOld = fReadDcmFiles({ vecPaths[i] }, { c->key }, true)[0];
+                        if(docOld.bOK) {
+                            if(!fGetDcmValue(docOld.vecData, c->key, c->strOld)) {
+                                c->strOld = "(not there)";
+                            }
+                            c->strOld = fValidUtf8(c->strOld);
+                        }
+                    }
+                    const DcmElem* pElem = fFindElem(vecDocs[i].vecData, c->key);
+                    if(pElem && pElem->vr != c->vr) {
+                        change.vecOps.emplace_back("-e", c->key.toString());    //Stored with another VR: put back with its own.
+                    }
+                    change.vecOps.emplace_back("-i", c->key.toString() + "=" + c->strValue);
+                    c->intImages++;
+                }
+                vecSaved.push_back(std::move(change));
             }
-            if(!strWhy.empty()) {
-                break;
+            if(strWhy.empty()) {
+                fChangeCopies(vecSaved, temp);
+                for(const DcmChange& change : vecSaved) {
+                    if(!change.strError.empty()) {
+                        strWhy = change.filePath.filename().string() + ": " + change.strError;
+                        break;
+                    }
+                }
             }
-            const fs::path tmpPath = filePath.string() + ".primaltmp";
-            cond = fileFormat.saveFile(OFFilename(tmpPath.c_str()), EXS_Unknown);
-            if(cond.bad()) {
-                fs::remove(tmpPath, ec);
-                strWhy = filePath.filename().string() + ": cannot save: " + cond.text();
-                break;
-            }
-            vecSaved.emplace_back(tmpPath, filePath);
+        } catch(const std::exception& e) {
+            strWhy = e.what();
         }
         if(strWhy.empty() && vecSaved.empty()) {
             strWhy = "no image of the copy matches the changes' series or image.";
         }
         if(!strWhy.empty()) {
-            for(const auto& saved : vecSaved) {
-                fs::remove(saved.first, ec);
+            for(const DcmChange& change : vecSaved) {
+                if(!change.tmpPath.empty()) {
+                    fs::remove(change.tmpPath, ec);
+                }
             }
             failCopy(strWhy);
             continue;
         }
         int intSwapped = 0;
-        for(const auto& saved : vecSaved) {
-            fs::rename(saved.first, saved.second, ec);
-            if(ec) {
-                strWhy = saved.second.filename().string() + ": cannot replace the file: " + ec.message();
+        for(DcmChange& change : vecSaved) {
+            if(!fSwapIn(change)) {
+                strWhy = change.filePath.filename().string() + ": " + change.strError;
                 break;
             }
             intSwapped++;
         }
         if(!strWhy.empty()) {
             //Some files are changed and some not: keep the copy (never the original) and say so.
-            for(const auto& saved : vecSaved) {
-                fs::remove(saved.first, ec);
+            for(const DcmChange& change : vecSaved) {
+                fs::remove(change.tmpPath, ec);
             }
             fail(strWhy + "  " + std::to_string(intSwapped) + " of " + std::to_string(vecSaved.size()) + " image(s) of " + strTarget
                  + " were changed; delete that copy and edit again.");
@@ -7336,15 +8282,17 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
         }
         std::string strMatched;
         bool bMatch = false;
-        for(const fs::path& filePath : fListDcmFiles(dirPath)) {
-            DcmFileFormat fileFormat;
-            std::string strError, strValue;
-            if(!fLoadDcmFile(filePath, fileFormat, strError)) {
-                fWriteLog(strPUID + " PROC " + rule.strName + " file " + filePath.filename().string() + " " + strError, "/var/log/primal/primal.log");
+        const std::vector<fs::path> vecFiles = fListDcmFiles(dirPath);
+        const std::vector<DcmDoc> vecDocs = fReadDcmFiles(vecFiles, { rule.tagKey });
+        for(std::size_t i = 0; i < vecFiles.size(); i++) {
+            const fs::path& filePath = vecFiles[i];
+            std::string strValue;
+            if(!vecDocs[i].bOK) {
+                fWriteLog(strPUID + " PROC " + rule.strName + " file " + filePath.filename().string() + " " + vecDocs[i].strError, "/var/log/primal/primal.log");
                 bAllOK = false;
                 break;
             }
-            if(!fGetDcmValue(fileFormat.getDataset(), rule.tagKey, strValue)) {
+            if(!fGetDcmValue(vecDocs[i].vecData, rule.tagKey, strValue)) {
                 continue;
             }
             try {
@@ -8725,7 +9673,7 @@ static bool fDcmSend(const std::string& strAET, const std::string& strAEC, const
                      const std::string& strPort, const std::string& strLocation, std::string& strWhy) {
     strWhy.clear();
     std::string strOutput;
-    const int intRet = fRunCommand({std::string(PRIM_DCMTK_BIN) + "/dcmsend", "-ll", "debug", "-aet", strAET, "-aec", strAEC,
+    const int intRet = fRunCommand({fDcmtk("dcmsend"), "-ll", "debug", "-aet", strAET, "-aec", strAEC,
                                     strHIP, strPort, "+sd", strLocation, "+sp", "*.dcm"}, strOutput);
     {
         std::ofstream ofLog("/var/log/primal/prim_server_out.log", std::ios::app);
@@ -10054,10 +11002,20 @@ int main(int argc, char* argv[]) {
     if(const int intExit = fCheckFolders()) {
         return intExit;
     }
-    //dcmdata needs its data dictionary (installed with DCMTK) to read files.
-    if(!dcmDataDict.isDictionaryLoaded()) {
-        fWriteLog("ERROR: DCMTK's data dictionary could not be loaded (" + std::string(DCM_DICT_DEFAULT_PATH) + ").  Check the DCMTK install, or set DCMDICTPATH.", "/var/log/primal/primal.log");
-        return 1;
+    //Everything about DICOM files is done by DCMTK's programs.
+    {
+        std::string strWhy;
+        if(!fFindDcmtk(strWhy)) {
+            fWriteLog("ERROR: DCMTK's programs weren't found: " + strWhy + ".  Install DCMTK (the primal-dcmtk package).", "/var/log/primal/primal.log");
+            return 78;   //The service doesn't start prim_server again after this one.
+        }
+        fWriteLog("Using DCMTK " + (g_strDcmtkVersion.empty() ? std::string("(unknown version)") : g_strDcmtkVersion) + " in " + g_strDcmtkBin + ".", "/var/log/primal/primal.log");
+        if(g_strDcmtkDict.empty()) {
+            fWriteLog("WARNING: DCMTK's data dictionary files weren't found: VR rules and private package.conf tags will fail.", "/var/log/primal/primal.log");
+        }
+        if(g_strStorescpCfg.empty()) {
+            fWriteLog("WARNING: DCMTK's storescp.cfg wasn't found: receivers accept every transfer syntax storescp knows.", "/var/log/primal/primal.log");
+        }
     }
 
     //Whether the last run stopped cleanly: the mark is there while prim_server runs and removed when it stops
