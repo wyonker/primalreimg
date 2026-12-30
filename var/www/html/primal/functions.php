@@ -1,11 +1,11 @@
 <?php
 	// License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.00.39
-	//2026-12-29
+	//Version 1.01.00
+	//2026-12-30
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 20);
+define('PRIMAL_DBVER', 21);
 //The name people see.  The folders, packages, database and services keep the name primal.
 define('PRIMAL_NAME', 'PRIMAL Reimagined');
 $strPrimalName = PRIMAL_NAME;   //For the pages' <<<EOT text, which can't hold a constant.
@@ -18,7 +18,7 @@ if(isset($conn) && $conn instanceof mysqli) {
 	$conn->set_charset('utf8mb4');
 }
 
-//Where PRIMAL is installed (prim_server, the DCMTK programs, script rules) and where it keeps study data
+//Where PRIMAL is installed (prim_server, the DCMTK programs) and where it keeps study data
 //by default.  The install folder is fixed (prim_server is built for it).  The data folder can be set with
 //PRIMALDATA=<folder> in /etc/primal/primal.db; it is only the default offered for new receivers and
 //destinations, since each one's folders are stored with it.
@@ -39,16 +39,67 @@ function fPrimalServerName() {
 	return gethostname();
 }
 
-//Whether this server is still being set up (newsetup.php): config row setup_code, which primal_setup makes with a new
-//database and removes at the end.  Until then nobody can log in: primal still has the default password.
+//----- Setting up and upgrading.  primal_setup, which root runs, writes how each of its steps ended to
+///etc/primal/setup.state (KEY=value lines).  The pages only read it: newsetup.php guides a new server and upgrade.php
+//an upgrade.  The web server can't change that file or the list of versions.
+//The installed version, from /etc/primal/primal.version ('' when it can't be read).
+function fInstalledVersion() {
+	$strVersion = trim((string)strtok((string)@file_get_contents('/etc/primal/primal.version'), "\n"));
+	return preg_match('/^\d+\.\d+\.\d+$/D', $strVersion) ? $strVersion : '';
+}
+function fSetupState($strKey) {
+	return preg_match('/^' . preg_quote($strKey, '/') . '=(.*)$/m', (string)@file_get_contents('/etc/primal/setup.state'), $m) ? trim($m[1]) : '';
+}
+//Whether this is a new server that isn't set up yet.  Until it is there are no users, so nobody can log in.
 function fSetupPending() {
+	return fSetupState('KIND') === 'new';
+}
+//What this server has finished ('version_done') or primal has been told about ('version_seen'); '' for never, or when
+//the database is from before server_version (step 21).
+function fServerVersion($strColumn) {
 	global $conn;
 	try {
-		$result = $conn->query("SELECT 1 FROM config WHERE conf_name = 'setup_code' LIMIT 1;");
-		return $result instanceof mysqli_result && $result->num_rows > 0;
+		$stmt = $conn->prepare("SELECT version_done, version_seen FROM server_version WHERE servername = ?");
+		if(!$stmt) {
+			return '';
+		}
+		$strServer = fPrimalServerName();
+		$stmt->bind_param("s", $strServer);
+		$stmt->execute();
+		$row = $stmt->get_result()->fetch_assoc();
+		return $row ? (string)$row[$strColumn] : '';
 	} catch(Throwable $e) {
-		return false;
+		return '';
 	}
+}
+//The upgrades still to finish on this server: version => what it changes, from share/versions.conf, as prim_server
+//works it out (fUpgradeHold).  Empty when there is nothing to do.
+function fUpgradesPending() {
+	static $arrPending = null;
+	if($arrPending !== null || !(($GLOBALS['conn'] ?? null) instanceof mysqli)) {
+		return $arrPending ?? array();
+	}
+	$arrPending = array();
+	$strInstalled = fInstalledVersion();
+	$strDone = fServerVersion('version_done');
+	foreach(@file('/opt/primal/share/versions.conf', FILE_IGNORE_NEW_LINES) ?: array() as $strLine) {
+		if(preg_match('/^(\d+\.\d+\.\d+)\s*(.*)$/', trim($strLine), $m) && version_compare($m[1], $strDone === '' ? '0.0.0' : $strDone, '>')
+			&& version_compare($m[1], $strInstalled, '<=')) {
+			$arrPending[$m[1]] = $m[2];
+		}
+	}
+	return $arrPending;
+}
+//Marks the installed version as finished and seen (Finish), or only as seen (OK).
+function fServerVersionSet($bDone) {
+	global $conn;
+	$strServer = fPrimalServerName();
+	$strVersion = fInstalledVersion();
+	$strDone = $bDone ? $strVersion : '';
+	$stmt = $conn->prepare("INSERT INTO server_version (servername, version_done, version_seen, tdone) VALUES (?, ?, ?, NOW()) ON DUPLICATE KEY UPDATE"
+		. " version_seen = VALUES(version_seen)" . ($bDone ? ", version_done = VALUES(version_done), tdone = VALUES(tdone)" : ""));
+	$stmt->bind_param("sss", $strServer, $strDone, $strVersion);
+	return $stmt->execute();
 }
 
 //----- Shared by every page: access, headers, form tokens.
@@ -192,6 +243,22 @@ if(session_status() == PHP_SESSION_ACTIVE && (string)($_SESSION['loginid'] ?? ''
 	}
 }
 
+//An upgrade with something to do: until it is finished only primal can log in, and only to finish it (upgrade.php).
+//After any upgrade or a new install, primal's first login goes there too (login2.php sets show_upgrade).
+if(session_status() == PHP_SESSION_ACTIVE && (string)($_SESSION['loginid'] ?? '') !== ''
+	&& !in_array(basename($_SERVER['SCRIPT_NAME'] ?? ''), array('login.php', 'login2.php', 'logout.php', 'upgrade.php', 'newsetup.php', 'primal_email.php', 'password.php'), true)) {
+	if(!empty(fUpgradesPending()) && strcasecmp((string)$_SESSION['loginid'], 'primal') != 0) {
+		session_unset();
+		session_regenerate_id(true);
+		header('Location: login.php');
+		exit();
+	}
+	if(!empty(fUpgradesPending()) || !empty($_SESSION['show_upgrade'])) {
+		header('Location: upgrade.php');
+		exit();
+	}
+}
+
 //The primal account must have an email address (PRIMAL's notices go there).  Until it does, a primal login
 //goes to primal_email.php and nowhere else (login2.php sets need_email).
 if(session_status() == PHP_SESSION_ACTIVE && !empty($_SESSION['need_email']) && ($_SESSION['active'] ?? '') == '1'
@@ -328,8 +395,8 @@ function fLockMinutes($intLockouts) {
 //----- Local login passwords (user.password).
 //Stored as password_hash() hashes.  Before 5.05.05 they were base64 of the password, which anyone who could
 //read the user table could reverse: a login with one of those still works, and fPasswordCheck says to store
-//it again as a hash (login2.php does).  The install's primal account starts with the password primal, which
-//must be changed at the first login (active = -1, database step 13; login2.php also asks whenever it is used).
+//it again as a hash (login2.php does).  Installs before 6.02.00 made the primal account with the password primal,
+//which must be changed at the first login (active = -1, database step 13; login2.php also asks whenever it is used).
 define('PRIMAL_DEFAULT_PASSWORD', 'primal');
 //A login ID: 1 to 36 letters, numbers, dots, dashes and underscores (an AD account's ID is its AD name, such as
 //john.smith).  The same rule on the login page, Add User and Edit User.
@@ -473,6 +540,11 @@ function fPasswordCheck($strTyped, $strStored, &$bRehash = null) {
 	if($strStored === '' || $strTyped === '') {
 		return false;
 	}
+	//The hash primal_setup makes (SHA-512 crypt): it is stored again as the pages' own at the first login.
+	if(strpos($strStored, '$6$') === 0) {
+		$bRehash = password_verify($strTyped, $strStored);
+		return $bRehash;
+	}
 	$arrInfo = password_get_info($strStored);
 	if(!empty($arrInfo['algo'])) {
 		if(!password_verify($strTyped, $strStored)) {
@@ -573,7 +645,7 @@ if(!defined('PRIMAL_ROOT')) {
 	define('PRIMAL_ROOT', '/opt/primal');
 	define('PRIMAL_BIN', PRIMAL_ROOT . '/bin');
 	define('PRIMAL_DCMTK_BIN', fDcmtkBin());
-	define('PRIMAL_SCRIPTS', PRIMAL_ROOT . '/scripts');
+	define('PRIMAL_SCRIPTS', '/usr/local/primal');
 	define('PRIMAL_DATA', fPrimalConfValue('PRIMALDATA', '/var/opt/primal'));
 }
 
@@ -712,6 +784,132 @@ function Check_DB_Version() {
 		exit;
 	}
 }
+
+//----- CHANGELOG.md as HTML, for changelog.php and upgrade.php.
+//Inline Markdown on one line of text: `code` first (nothing inside it is changed), then **bold** and *italic*.
+function fClInline($strText) {
+	$arrParts = preg_split('/(`[^`]+`)/', $strText, -1, PREG_SPLIT_DELIM_CAPTURE);
+	$strOut = '';
+	foreach($arrParts as $strPart) {
+		if(strlen($strPart) > 1 && $strPart[0] == '`' && substr($strPart, -1) == '`') {
+			$strOut .= '<code>' . htmlspecialchars(substr($strPart, 1, -1), ENT_QUOTES) . '</code>';
+			continue;
+		}
+		$strPart = htmlspecialchars($strPart, ENT_QUOTES);
+		$strPart = preg_replace('/\*\*(.+?)\*\*/', '<b>$1</b>', $strPart);
+		$strPart = preg_replace('/(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])/', '<i>$1</i>', $strPart);
+		$strOut .= $strPart;
+	}
+	return $strOut;
+}
+
+//The version a "## 5.05.03 (2026-12-15)" heading is for, or ''.
+function fClHeadingVersion($strHeading) {
+	return preg_match('/^(\d+\.\d+\.\d+)\b/', $strHeading, $arrMatch) ? $arrMatch[1] : '';
+}
+
+//Markdown lines to HTML.  $strInstalled: the installed version, whose heading is marked.
+function fClRender($arrLines, $strInstalled) {
+	$strOut = '';
+	$arrLists = array();      //Open lists, innermost last: array(type, indent of the marker, indent of its text).
+	$bLi = false;             //An <li> of the innermost list is open.
+	$bPara = false;           //A <p> outside the lists is open.
+	$bBlank = false;          //The line before was blank.
+	$bFence = false;          //Inside a ``` block.
+	$closePara = function() use (&$strOut, &$bPara) {
+		if($bPara) {
+			$strOut .= "</p>\n";
+			$bPara = false;
+		}
+	};
+	//Close lists until only those whose text starts at or before $intIndent are open (-1: all of them).
+	$closeLists = function($intIndent) use (&$strOut, &$arrLists, &$bLi) {
+		while(count($arrLists) > 0 && ($intIndent < 0 || end($arrLists)[2] > $intIndent)) {
+			$arrList = array_pop($arrLists);
+			$strOut .= "</li></" . $arrList[0] . ">\n";
+			$bLi = (count($arrLists) > 0);
+		}
+	};
+	foreach($arrLines as $strLine) {
+		$strLine = rtrim($strLine, "\r\n");
+		if(preg_match('/^\s*```/', $strLine)) {
+			$closePara();
+			$closeLists(-1);
+			$strOut .= $bFence ? "</pre>\n" : '<pre class="clpre">';
+			$bFence = !$bFence;
+			continue;
+		}
+		if($bFence) {
+			$strOut .= htmlspecialchars($strLine, ENT_QUOTES) . "\n";
+			continue;
+		}
+		if(trim($strLine) === '') {
+			$closePara();
+			$bBlank = true;
+			continue;
+		}
+		$intIndent = strlen($strLine) - strlen(ltrim($strLine, ' '));
+		if(preg_match('/^(#{1,4})\s+(.*)$/', $strLine, $arrMatch)) {
+			$closePara();
+			$closeLists(-1);
+			$intLevel = min(5, strlen($arrMatch[1]) + 1);
+			$strVersion = fClHeadingVersion($arrMatch[2]);
+			$bThis = ($strVersion !== '' && $strVersion === $strInstalled);
+			$strOut .= '<h' . $intLevel . ($strVersion !== '' ? ' id="v' . htmlspecialchars($strVersion, ENT_QUOTES) . '"' : '')
+				. ($bThis ? ' class="clthis"' : '') . '>' . fClInline($arrMatch[2])
+				. ($bThis ? ' <span class="clmark">installed on this server</span>' : '') . '</h' . $intLevel . ">\n";
+			$bBlank = false;
+			continue;
+		}
+		if(preg_match('/^( *)([-*]|\d+\.) +(.*)$/', $strLine, $arrMatch)) {
+			$closePara();
+			$intMarker = strlen($arrMatch[1]);
+			$strType = ctype_digit(substr($arrMatch[2], 0, 1)) ? 'ol' : 'ul';
+			//Lists nested deeper than this item end; a list at this indent gets another item.
+			while(count($arrLists) > 0 && end($arrLists)[1] > $intMarker) {
+				$arrList = array_pop($arrLists);
+				$strOut .= "</li></" . $arrList[0] . ">\n";
+			}
+			$intText = $intMarker + strlen($arrMatch[2]) + 1;
+			if(count($arrLists) > 0 && end($arrLists)[1] == $intMarker) {
+				$strOut .= "</li>\n<li>";
+			} else {
+				$strOut .= '<' . $strType . "><li>";
+				$arrLists[] = array($strType, $intMarker, $intText);
+			}
+			$bLi = true;
+			$strOut .= fClInline($arrMatch[3]);
+			$bBlank = false;
+			continue;
+		}
+		if(count($arrLists) > 0 && $intIndent > 0) {
+			//More text of a list item: the innermost one whose text starts at or before this line.
+			$closeLists($intIndent);
+			if(count($arrLists) > 0) {
+				$strOut .= ($bBlank ? '<br><br>' : ' ') . fClInline(ltrim($strLine));
+				$bBlank = false;
+				continue;
+			}
+		}
+		//Ordinary text: a paragraph.
+		$closeLists(-1);
+		if(!$bPara) {
+			$strOut .= '<p>';
+			$bPara = true;
+		} else {
+			$strOut .= ' ';
+		}
+		$strOut .= fClInline(trim($strLine));
+		$bBlank = false;
+	}
+	$closePara();
+	$closeLists(-1);
+	if($bFence) {
+		$strOut .= "</pre>\n";
+	}
+	return $strOut;
+}
+
 
 //prim_server runs as the systemd service prim_server.service.  The pages reach it through
 //PRIMAL_BIN/prim_service_web (primal-web), the one program the web server may run outside SELinux's

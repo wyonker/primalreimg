@@ -1,7 +1,7 @@
 <?php
 	//License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.01.03
-	//2026-12-28
+	//Version 1.01.04
+	//2026-12-30
 	//Server overview, for security level 254: prim_server's state (with Start, Stop and Restart), the DCMTK
 	//programs running, each receiver's storescp listener against its settings, the end of primal.log (with a link
 	//to the Logs page, logs.php), its queues, the system's load, memory and busiest processes (from top), disk space (df)
@@ -425,7 +425,7 @@ function fOvDcmtkWhat($strComm) {
 		'dcm2json' => 'Writes a DICOM file as JSON.',
 		'xml2dcm' => 'Makes a DICOM file from XML.',
 		'dump2dcm' => 'Makes a DICOM file from a text dump of its tags.',
-		'img2dcm' => 'Makes a DICOM file from a JPEG or BMP picture: the key image script.',
+		'img2dcm' => 'Makes a DICOM file from a JPEG or BMP picture.',
 		'dcmscale' => 'Resizes DICOM images.',
 		'dcmquant' => 'Turns colour DICOM images into palette colour.',
 		'dcmmkdir' => 'Makes a DICOMDIR (the index of a DICOM CD or DVD).',

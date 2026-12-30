@@ -1,5 +1,5 @@
-# Version 1.05.00
-# 2026-12-29
+# Version 1.06.00
+# 2026-12-30
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
 
@@ -32,11 +32,12 @@ PRIMAL Reimagined (PRIMAL-RE) receives DICOM studies, applies rules to them and 
 Summary:        PRIMAL Reimagined server (prim_server)
 # prim_server runs the DCMTK programs: primal-dcmtk, or another DCMTK in /usr/local/bin or /usr/bin.
 Recommends:     primal-dcmtk
-# get_key_image.bash and the database setup use the mysql client and curl.
+# The database setup uses the mysql client.
 Requires:       mariadb
-Requires:       curl
 # primal_db (database backup, upgrade and restore) gzips its dumps.
 Requires:       gzip
+# primal_setup hashes the primal account's password with it.
+Requires:       openssl
 # The SR->SC rule action draws the report pages with Ghostscript.
 Requires:       ghostscript
 Requires(pre):  shadow-utils
@@ -84,15 +85,16 @@ g++ %{optflags} -std=c++20 -pthread -DPRIMAL_WITH_MYSQL $(mariadb_config --cflag
 %install
 # Server
 install -D -m 0755 home/source/prim_server %{buildroot}%{primal_root}/bin/prim_server
-install -D -m 0755 home/source/get_key_image.bash %{buildroot}%{primal_root}/scripts/get_key_image.bash
 install -D -m 0644 home/dicom/install/install.sql %{buildroot}%{primal_root}/share/install.sql
 # The database upgrade steps primal_db upgrade runs (db/003.sql, ...), next to install.sql.
 install -d -m 0755 %{buildroot}%{primal_root}/share/db
 install -m 0644 home/dicom/install/db/*.sql %{buildroot}%{primal_root}/share/db/
 install -D -m 0755 home/dicom/install/primal_db.bash %{buildroot}%{primal_root}/bin/primal_db
 install -D -m 0755 packaging/rpm/primal_selinux %{buildroot}%{primal_root}/bin/primal_selinux
-# Sets a new server up (with the web setup page), or brings one up to date after an upgrade.
+# Sets a new server up, or does an upgrade's steps; the web pages say which command to run.
 install -D -m 0755 packaging/rpm/primal_setup %{buildroot}%{primal_root}/bin/primal_setup
+# The versions an upgrade to or past needs something done for, before prim_server runs again.
+install -D -m 0644 packaging/rpm/versions.conf %{buildroot}%{primal_root}/share/versions.conf
 # What primal_setup runs on a server with a PRIMAL from before the packages.
 install -D -m 0755 install.bash %{buildroot}%{primal_root}/share/install.bash
 install -D -m 0755 migrate_layout.bash %{buildroot}%{primal_root}/share/migrate_layout.bash
@@ -100,7 +102,8 @@ install -D -m 0644 packaging/rpm/README.rpm %{buildroot}%{primal_root}/share/REA
 install -D -m 0644 packaging/rpm/prim_server.service %{buildroot}%{_unitdir}/prim_server.service
 install -D -m 0640 etc/primal/primal.db %{buildroot}%{_sysconfdir}/primal/primal.db
 install -D -m 0644 etc/primal/primal.version %{buildroot}%{_sysconfdir}/primal/primal.version
-install -D -m 0644 etc/primal/keyimage.conf.example %{buildroot}%{_sysconfdir}/primal/keyimage.conf.example
+# How primal_setup's steps ended, for the web pages; it writes the file.
+touch %{buildroot}%{_sysconfdir}/primal/setup.state
 install -D -m 0644 packaging/rpm/primal.logrotate %{buildroot}%{_sysconfdir}/logrotate.d/primal
 install -D -m 0644 packaging/rpm/primal-profile.sh %{buildroot}%{_sysconfdir}/profile.d/primal.sh
 for DIR in inbound processing outbound sent hold error archive
@@ -196,9 +199,7 @@ exit 0
 %dir %{primal_root}
 %dir %{primal_root}/bin
 %dir %{primal_root}/share
-%dir %{primal_root}/scripts
 %{primal_root}/bin/prim_server
-%{primal_root}/scripts/get_key_image.bash
 %{primal_root}/share/install.sql
 %{primal_root}/share/db
 %{primal_root}/share/install.bash
@@ -206,12 +207,13 @@ exit 0
 %{primal_root}/bin/primal_db
 %{primal_root}/bin/primal_selinux
 %{primal_root}/bin/primal_setup
+%{primal_root}/share/versions.conf
 %doc %{primal_root}/share/README.rpm
 %{_unitdir}/prim_server.service
 %dir %{_sysconfdir}/primal
 %attr(0640,root,primal) %config(noreplace) %{_sysconfdir}/primal/primal.db
 %{_sysconfdir}/primal/primal.version
-%{_sysconfdir}/primal/keyimage.conf.example
+%ghost %attr(0644,root,root) %{_sysconfdir}/primal/setup.state
 %config(noreplace) %{_sysconfdir}/logrotate.d/primal
 %{_sysconfdir}/profile.d/primal.sh
 %dir %{primal_data}
@@ -236,6 +238,10 @@ exit 0
 %doc %{primal_root}/share/CHANGELOG.md
 
 %changelog
+* Wed Dec 30 2026 Will Yonker - %{primal_version}-1
+- The key image script and its example settings are no longer packaged, nor is the scripts folder (scripts: /usr/local/primal).
+- versions.conf: the upgrades with steps to do.  primal-server requires openssl.
+
 * Tue Dec 29 2026 Will Yonker - %{primal_version}-1
 - prim_server runs the installed DCMTK programs instead of being linked with DCMTK, so it is not tied to a DCMTK version.
 

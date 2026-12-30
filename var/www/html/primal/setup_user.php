@@ -1,10 +1,10 @@
 <?php
 	//License: AGPL 3.0 or later (see LICENSE)
-	//Version 2.00.00
-	//2026-12-28
+	//Version 2.01.00
+	//2026-12-30
 	//Written by Will Yonker
 	//Setup User: the users at or below your own security level, to search, sort and open (update_user.php), and the
-	//access requests of AD users who have no account (request_access.php).  A declined request is kept, so that person
+	//access requests of people who have no account (request_access.php), who PRIMAL hasn't checked.  A declined request is kept, so that person
 	//can't ask again until Allow again removes it; its reason is only shown here.
 	//Address: sort (level, login or name) and dir (asc or desc), page (1 is the first).
 session_start();
@@ -94,13 +94,15 @@ $arrWaiting = fSuRun('SELECT * FROM access_request WHERE status = 0 ORDER BY tre
 $arrDeclined = fSuRun('SELECT * FROM access_request WHERE status = 1 ORDER BY trequest');
 if(!empty($arrWaiting)) {
 	echo '<h3>' . count($arrWaiting) . ' access request' . (count($arrWaiting) == 1 ? '' : 's') . ' waiting</h3>';
-	fSuRequests($arrWaiting, array('loginid' => 'AD login', 'username' => 'Name', 'email' => 'Email', 'note' => 'What they need', 'trequest' => 'Asked'),
+	echo '<p><b>PRIMAL hasn\'t checked who these are from.</b>  The names and email addresses are only what was typed in.  An AD account is safe to make, since'
+		. ' logging in takes that person\'s AD password.  Before you make a local account, check with the person that they asked.</p>';
+	fSuRequests($arrWaiting, array('loginid' => 'User name', 'username' => 'Name', 'email' => 'Email', 'note' => 'What they need', 'ip' => 'From', 'trequest' => 'Asked'),
 		'<input type="text" name="reason" maxlength="500" placeholder="Reason (administrators only)"> <button type="submit" name="decline"'
 		. ' onclick="return confirm(\'Decline this request?  They won\\\'t be able to ask again unless you allow it.\')">Decline</button>');
 }
 if(!empty($arrDeclined)) {
 	echo '<details><summary>' . count($arrDeclined) . ' declined request' . (count($arrDeclined) == 1 ? '' : 's') . '</summary>';
-	fSuRequests($arrDeclined, array('loginid' => 'AD login', 'username' => 'Name', 'trequest' => 'Asked', 'tdecided' => 'Declined', 'decided_by' => 'By', 'reason' => 'Reason'),
+	fSuRequests($arrDeclined, array('loginid' => 'User name', 'username' => 'Name', 'trequest' => 'Asked', 'tdecided' => 'Declined', 'decided_by' => 'By', 'reason' => 'Reason'),
 		'<button type="submit" name="allow">Allow again</button>');
 	echo '</details>';
 }

@@ -1,7 +1,7 @@
 <?php
 	//License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.02.04
-	//2026-12-28
+	//Version 1.02.05
+	//2026-12-30
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -64,13 +64,31 @@ function fSetupWhat($strTable, $arrRow) {
 	return $strKind . ' ' . (isset($arrRow[$strTable . '_id']) ? $arrRow[$strTable . '_id'] . ' ' : '') . '"' . ($arrRow[$strNameCol] ?? '') . '"';
 }
 
-$arrFiles = is_dir(PRIMAL_SCRIPTS) ? scandir(PRIMAL_SCRIPTS) : array();
-
+//Why a rule can't run the script $strFile, or ''.  Scripts run only from PRIMAL_SCRIPTS, on every server the rule applies to;
+//this looks on the server the page is on.  The permission bits: SELinux can keep is_executable from answering.
+function fScriptProblem($strFile) {
+	if(!is_dir(PRIMAL_SCRIPTS)) {
+		return 'The folder ' . PRIMAL_SCRIPTS . ' doesn\'t exist on this server.  Make it, and put your script in it, before you save the rule.';
+	}
+	if(!preg_match('/^[A-Za-z0-9_][A-Za-z0-9._-]*\.bash$/D', $strFile)) {
+		return 'Choose a script: a file in ' . PRIMAL_SCRIPTS . ' whose name ends in .bash, with only letters, digits, dots, dashes and underscores in it.';
+	}
+	if(!is_file(PRIMAL_SCRIPTS . '/' . $strFile)) {
+		return PRIMAL_SCRIPTS . '/' . $strFile . ' doesn\'t exist on this server.  Put it there before you save the rule.';
+	}
+	if((fileperms(PRIMAL_SCRIPTS . '/' . $strFile) & 0111) == 0) {
+		return PRIMAL_SCRIPTS . '/' . $strFile . ' isn\'t executable.  Run  chmod 755 ' . PRIMAL_SCRIPTS . '/' . $strFile . '  before you save the rule.';
+	}
+	return '';
+}
 $strOption = "";
-foreach($arrFiles as $strFile) {
-	if($strFile != "." && $strFile != "..") {
+foreach((is_dir(PRIMAL_SCRIPTS) ? (@scandir(PRIMAL_SCRIPTS) ?: array()) : array()) as $strFile) {
+	if(fScriptProblem($strFile) === '') {
 		$strOption .= '<option value=\"' . $strFile . '\">' . $strFile . '</option>';
 	}
+}
+if($strOption === "") {
+	$strOption = '<option value=\"\">No .bash scripts in ' . PRIMAL_SCRIPTS . '</option>';
 }
 $strOption .= '</select>';
 
@@ -935,6 +953,10 @@ if($_GET['action'] == 'Rec') {
 			echo '<tr><td>' . '<span id="heading">Script:</span></td>';
 			echo '<td><span id="proc_tag1"><select name="proc_tag">';
 			$strOption2 = str_replace("\\", "", $strOption);
+			if(fScriptProblem((string)$row['proc_tag']) !== '') {
+				//Shown as it is, not as the first script in the list.
+				echo '<option value="' . fSH($row['proc_tag']) . '" selected>' . fSH($row['proc_tag']) . ' (not usable)</option>';
+			}
 			$strOption2 = str_replace($row['proc_tag'] . "\"", $row['proc_tag'] . "\"" . " selected", $strOption2);
 			echo $strOption2;
 			echo '</span></td></tr>';
@@ -1411,6 +1433,12 @@ function fSaveRule($conn, $intRuleId, $arrPost) {
 		$strTag = strtoupper(trim($strTag));
 		if(!preg_match('/^(MSG|[A-Z][A-Z0-9]{2}(-[1-9][0-9]{0,2}(\.[1-9][0-9]{0,2}){0,2})?)$/', $strTag)) {
 			return 'The HL7 field "' . $strTag . '" isn\'t a field reference.  Give one such as MSH-9, ORC-1, PID-3.1 or OBR-4.2, a segment name such as PID, or MSG for the whole message.';
+		}
+	}
+	if($strType == 'script') {
+		$strProblem = fScriptProblem($strTag);
+		if($strProblem !== '') {
+			return $strProblem;
 		}
 	}
 	if($strType == 'vr') {

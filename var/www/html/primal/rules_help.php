@@ -1,7 +1,7 @@
 <?php
 	//License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.01.05
-	//2026-12-28
+	//Version 1.01.06
+	//2026-12-30
 	//How processing rules work: the fields, the order they run in, each action and how the actions work
 	//together.  Linked from the rule notes pop-up on setup.php and setup_test.php.  Keep it in step with
 	//prim_server (fLoadRules, fApplyRules, fApplyFileRules, fRuleTag, fProcessStudy).
@@ -68,7 +68,8 @@ with the <b>test</b> link next to Rule Condition on the rule's page.</p>
 	in each file and can change them to another VR (<a href="#vr">below</a>).  <b>HL7</b>: tests a field of an HL7 receiver's messages (<a href="#hl7">below</a>).
 	date, time and date/time are not implemented yet: such rules do nothing.</td></tr>
 <tr><td>Tag ID</td><td>For a tag rule, the tag, such as <code>0008,103E</code> (Series Description).  For a script rule, the
-	script's file name in <code>/opt/primal/scripts</code>.  For a VR rule (shown as VR), the VR, such as <code>UT</code>.  For an HL7 rule, the field, such as <code>ORC-1</code> or <code>PID-3.1</code>.</td></tr>
+	script's file name in <code>/usr/local/primal</code>, the only folder scripts run from.  Your own scripts go there: the rule
+	can't be saved until the script is there, is executable and its name ends in <code>.bash</code>.  For a VR rule (shown as VR), the VR, such as <code>UT</code>.  For an HL7 rule, the field, such as <code>ORC-1</code> or <code>PID-3.1</code>.</td></tr>
 <tr><td>Operator Type</td><td>How the Rule Condition is compared with the tag's value (<a href="#operators">below</a>).</td></tr>
 <tr><td>Rule Condition</td><td>What the tag's value is compared with.  If it matches, the rule's action happens; if not, the rule does nothing to that file.</td></tr>
 <tr><td>Action</td><td>What happens when the condition matches (<a href="#actions">below</a>).</td></tr>

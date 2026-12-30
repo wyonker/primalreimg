@@ -19,5 +19,7 @@ Hardware Requirements:
      sudo dnf install ./primal-server-*.rpm ./primal-web-*.rpm mariadb-server
      sudo systemctl enable --now httpd php-fpm
 * Open https://<server>/primal/ and follow the setup page.  It shows the commands to run.
+* To upgrade, install the new packages the same way, then log in to PRIMAL as primal.  It says if there is
+  anything to do.
 
 The whole description, and how to build the packages, is in packaging/rpm/README.rpm.

@@ -1,38 +1,87 @@
 #!/bin/bash
-# Version 1.01.00
-# 2026-12-28
+# Version 2.00.00
+# 2026-12-30
 # License: AGPL 3.0 or later (see LICENSE)
-# Sets PRIMAL up on this server after its packages are installed (dnf), or brings it up to date after an upgrade.
-# The web setup page (https://<server>/primal/) guides a new server through it: the web pages never run anything as
-# root, so they show these commands for someone with root to run.
+# Sets PRIMAL up on this server after its packages are installed (dnf), and does the steps of an upgrade.
+# The web pages (https://<server>/primal/) guide you through it, for a new server and for an upgrade: they never run
+# anything as root, so they show these commands for someone with root to run, and read how each one ended from
+# /etc/primal/setup.state.
 #
-#   primal_setup            a new server: creates the databases and their logins, starts the web server and prints a
-#                           one-time code for the setup page, which does the rest.  A server already set up: brings
-#                           the databases up to date, repairs the logins, and starts prim_server.  Harmless to repeat.
-#   primal_setup code       prints a new code for the setup page (they last 24 hours)
-#   primal_setup finish     the setup page's last step: shows the answers given there (the server's name, AD logins),
-#                           asks whether to apply them (PRIMAL_CONFIRM=yes answers that), writes them to
-#                           /etc/primal, and starts prim_server
+# A new server, in this order:
+#   primal_setup            creates the databases and their logins, and starts the web server
+#   primal_setup server     asks for this server's name, the encryption key and the AD settings
+#   primal_setup finish     starts prim_server, asks for a password for the primal account and makes the account.
+#                           There are no users before that, so nobody can log in
+# An upgrade, in this order (prim_server doesn't run until the web pages' Finish button, when there are steps to do):
+#   primal_setup            brings the databases up to date, repairs their logins, and says which steps are needed.
+#                           With no steps to do it starts prim_server.  Harmless to repeat
+#   primal_setup scripts    checks that the scripts this server's rules run are in /usr/local/primal
+#   primal_setup move       moves the studies of a PRIMAL from before the packages from /home/dicom to /var/opt/primal
+# Any time:
+#   primal_setup password   sets a new password for the primal account and turns the account back on
 #   primal_setup key        makes the encryption key, if there is none
-#   primal_setup --no-web   a new server without the setup page: it asks here, or takes PRIMAL_SERVERNAME=<name> and
-#                           PRIMAL_CREATE_KEY=yes|no.  Then log in as primal / primal and change the password.
+#   primal_setup --no-web   does all the steps, for a new server or an upgrade, without the web pages
 #
+# Answers can be given beforehand: PRIMAL_SERVERNAME=<name>, PRIMAL_CREATE_KEY=yes|no and PRIMAL_PASSWORD=<password>.
 # PRIMAL_DBUSER and PRIMAL_DBPASS set prim_server's database login on a new server (default: primal, with a generated
 # password).  It opens no firewall ports and changes no system-wide settings: it says what is needed.
 # On a server with an older PRIMAL, from before the packages, it first clears the old services and scripts away
-# (share/install.bash), and moves the studies from /home/dicom to /var/opt/primal (share/migrate_layout.bash).
+# (share/install.bash); the move step is share/migrate_layout.bash.
 # Packaged by primal-server as /opt/primal/bin/primal_setup.
 
 PATH=/usr/bin:/usr/sbin
 PRIMAL_ROOT=/opt/primal
 PRIMAL_DB_FILE=/etc/primal/primal.db
 PRIMAL_WEB_CONF=/etc/primal/config.php
-#How long the setup page's code lasts, in hours.
-CODE_HOURS=24
-#The config rows of a setup under way: the page's code, and the answers given on the page.
-SETUP_ROWS="'setup_code', 'setup_until', 'setup_tries', 'setup_name', 'setup_ad', 'setup_ad_domain', 'setup_ad_short', 'setup_ad_base', 'setup_ad_server', 'setup_ad_ca'"
+PRIMAL_STATE=/etc/primal/setup.state
+PRIMAL_LOG=/var/log/primal/primal_setup.log
+#The only folder script rules run from (prim_server's PRIM_SCRIPT_DIR).
+SCRIPT_DIR=/usr/local/primal
+TOOL=$PRIMAL_ROOT/bin/primal_setup
+#Who runs this: the account that used sudo or logged in.
+WHO=${SUDO_USER:-$(logname 2>/dev/null)}
+WHO=${WHO:-root}
 
-fDie() { echo "Error:  $*" >&2; exit 1; }
+#The state file: KEY=value lines, readable by everyone (the web pages show it) and changed only here.
+#  KIND      new (being set up), upgrade or done
+#  VERSION   the PRIMAL version it is about
+#  database, server, finish, scripts, move   ok, failed, running, needed or none
+#  WHY       why the last step failed
+#  SCRIPTS   the scripts still missing: name:where it was, with spaces between them
+#  BY        who ran the steps
+fState() { sed -n "s/^$1=//p" "$PRIMAL_STATE" 2>/dev/null | head -1; }
+fSetState()
+{
+	local TMP
+	[ -e "$PRIMAL_STATE" ] || { : > "$PRIMAL_STATE"; chmod 644 "$PRIMAL_STATE"; }
+	TMP=$(mktemp) || return 1
+	{ grep -v "^$1=" "$PRIMAL_STATE"; printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\r\n\t' '   ')"; } > "$TMP"
+	cat "$TMP" > "$PRIMAL_STATE"
+	rm -f "$TMP"
+}
+fLog() { echo "$(date '+%Y-%m-%d %H:%M:%S')   $WHO   $*" >> "$PRIMAL_LOG" 2>/dev/null; }
+
+#The step being done.  It is marked as failed when this stops before fStepDone, whatever the reason.
+STEP=""
+fStep()
+{
+	STEP=$1
+	fSetState "$STEP" running
+	fSetState WHY ""
+	case " $(fState BY) " in *" $WHO "*) ;; *) fSetState BY "$(fState BY) $WHO" ;; esac
+	fLog "step $STEP of PRIMAL $VERSION ($(fState KIND)) started"
+}
+fStepDone() { fSetState "$STEP" "${1:-ok}"; fLog "step $STEP: ${1:-ok}"; STEP=""; }
+fEnd()
+{
+	[ -n "$STEP" ] || return
+	fSetState "$STEP" failed
+	[ -n "$(fState WHY)" ] || fSetState WHY "The command stopped before it was done.  What it printed says why."
+	fLog "step $STEP failed: $(fState WHY)"
+}
+trap fEnd EXIT
+trap 'exit 1' INT TERM HUP
+fDie() { echo "Error:  $*" >&2; [ -z "$STEP" ] || fSetState WHY "$*"; exit 1; }
 
 #Asks a yes/no question ($1); the environment variable named $2, when set, answers it.  Only yes counts.
 fAskYesNo()
@@ -157,34 +206,69 @@ fWriteServerName()
 	echo "This server's name is $1 (written to $PRIMAL_DB_FILE)."
 }
 fConfig() { mysql -N -B -e "SELECT conf_value FROM primal.config WHERE conf_name = '$1' LIMIT 1;" 2>/dev/null; }
-#Waiting for the setup page?  (Its code's row is there until "finish".)
-fPending() { [ -n "$(fConfig setup_code)" ]; }
+fInstalled() { head -1 /etc/primal/primal.version 2>/dev/null | tr -d ' \t\r'; }
+#Being set up as a new server?
+fIsNew() { [ "$(fState KIND)" == "new" ]; }
+#The version this server has finished ('' when never), and the same set to the installed one, which lets prim_server run.
+fVersionDone() { mysql -N -B -e "SELECT version_done FROM primal.server_version WHERE servername = '$(fServerName)';" 2>/dev/null; }
+fSetVersionDone()
+{
+	mysql -e "INSERT INTO primal.server_version (servername, version_done, tdone) VALUES ('$(fServerName)', '$VERSION', NOW())
+		ON DUPLICATE KEY UPDATE version_done = VALUES(version_done), tdone = VALUES(tdone);" || fDie "Could not write to the database."
+}
+#Is there an upgrade to finish: a version in share/versions.conf after the one finished, up to the installed one?
+fUpgradePending()
+{
+	local V DONEVER
+	DONEVER=$(fVersionDone)
+	for V in $(sed -n 's/^\([0-9][0-9.]*\)[[:space:]].*/\1/p' "$PRIMAL_ROOT/share/versions.conf")
+	do
+		[ "$V" != "$DONEVER" ] && [ "$(printf '%s\n%s\n' "$DONEVER" "$V" | sort -V | tail -1)" == "$V" ] \
+			&& [ "$(printf '%s\n%s\n' "$V" "$VERSION" | sort -V | tail -1)" == "$VERSION" ] && return 0
+	done
+	return 1
+}
 
-#An older PRIMAL, from before the packages.  fClearOld stops and removes its services and scripts, before the database
-#is upgraded.  fMoveOld moves its studies and the paths in the database, once the database, its login and the server's
-#name are ready.  Both do nothing on any other server.
+#An older PRIMAL, from before the packages: stops and removes its services and scripts, before the database is upgraded.
+#Does nothing on any other server.
 fClearOld()
 {
 	bash "$PRIMAL_ROOT/share/install.bash" --check || return 0
 	echo "This server has an older PRIMAL.  Clearing its services and scripts away"
 	bash "$PRIMAL_ROOT/share/install.bash" || fDie "The older PRIMAL could not be cleared away (see above).  Fix that, then run this again."
 }
-fMoveOld()
+#Are its studies, or the paths in the database, still in /home/dicom?
+fMoveNeeded()
 {
-	local DIR NAME OLD=0
-	NAME=$(fServerName)
+	local DIR
 	for DIR in inbound processing outbound sent hold error archive receive process send
 	do
-		[ -d "/home/dicom/$DIR" ] && [ ! -L "/home/dicom/$DIR" ] && OLD=1
+		[ -d "/home/dicom/$DIR" ] && [ ! -L "/home/dicom/$DIR" ] && return 0
 	done
-	[ ! -e /home/dicom/startup.bash ] || OLD=1
-	[ "$(mysql -N -B -e "SELECT COUNT(*) FROM primal.conf_rec WHERE conf_server = '$NAME' AND CONCAT_WS('|', '', rec_dir, proc_dir, out_dir, sent_dir, hold_dir, error_dir) LIKE '%|/home/dicom/%';")" == "0" ] || OLD=1
-	[ $OLD -eq 1 ] || return 0
-	echo "This server's studies are in /home/dicom.  Moving them to /var/opt/primal (on another disk this can take a while)"
-	bash "$PRIMAL_ROOT/share/migrate_layout.bash" --yes || fDie "The studies could not all be moved (see above).  PRIMAL isn't started.  Fix that, then run this again."
+	[ ! -e /home/dicom/startup.bash ] || return 0
+	[ "$(mysql -N -B -e "SELECT COUNT(*) FROM primal.conf_rec WHERE conf_server = '$(fServerName)' AND CONCAT_WS('|', '', rec_dir, proc_dir, out_dir, sent_dir, hold_dir, error_dir) LIKE '%|/home/dicom/%';")" != "0" ]
+}
+#The scripts this server's active rules run that aren't in SCRIPT_DIR yet: one name:source a line, the source being
+#where an earlier PRIMAL ran it from, if it is there.
+fMissingScripts()
+{
+	local NAME DIR FROM
+	mysql -N -B -e "SELECT DISTINCT TRIM(p.proc_tag) FROM primal.conf_proc p JOIN primal.conf_rec r ON r.conf_rec_id = p.conf_rec_id
+		WHERE p.active = 1 AND p.proc_type = 'script' AND (r.conf_server = '$(fServerName)' OR r.conf_name = '!Global!');" | while IFS= read -r NAME
+	do
+		#A name that isn't a plain file name never ran, and isn't put in a command.
+		[[ "$NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || continue
+		[ -f "$SCRIPT_DIR/$NAME" ] && [ -x "$SCRIPT_DIR/$NAME" ] && continue
+		FROM=""
+		for DIR in "$PRIMAL_ROOT/scripts" /home/dicom/scripts
+		do
+			[ -n "$FROM" ] || [ ! -f "$DIR/$NAME" ] || FROM="$DIR/$NAME"
+		done
+		echo "$NAME:$FROM"
+	done
 }
 
-#The server's name, for a server set up without the page.  Several servers can share one database, so each needs its
+#The server's name, for a server .  Several servers can share one database, so each needs its
 #own, and it must not change once the server is in use (prim_server refuses to start if it does).
 fAskServerName()
 {
@@ -297,24 +381,6 @@ fFirewallNote()
 		echo "The firewall doesn't let browsers reach the web pages yet.  To open it:"
 		echo "    firewall-cmd --permanent --add-service=https && firewall-cmd --reload"
 	fi
-}
-
-#The setup page's one-time code: 12 characters, without those that look alike.  Only its SHA-256 is kept.  Whoever
-#has it sets primal's password, so it is shown only here, to root.
-fNewCode()
-{
-	local CODE HASH
-	CODE=$(tr -dc 'ABCDEFGHJKMNPQRSTUVWXYZ23456789' < /dev/urandom | head -c 12)
-	[ ${#CODE} -eq 12 ] || fDie "Could not make a code."
-	HASH=$(printf '%s' "$CODE" | sha256sum | cut -d' ' -f1)
-	mysql -e "DELETE FROM primal.config WHERE conf_name IN ('setup_code', 'setup_until', 'setup_tries');
-		INSERT INTO primal.config (conf_name, conf_value) VALUES ('setup_code', '$HASH'), ('setup_until', UNIX_TIMESTAMP() + $CODE_HOURS * 3600), ('setup_tries', '0');" \
-		|| fDie "Could not store the code."
-	echo
-	echo "The code for the PRIMAL setup page:   ${CODE:0:4}-${CODE:4:4}-${CODE:8:4}"
-	echo
-	echo "Go back to the setup page and click Next, or open  https://$(hostname)/primal/"
-	echo "The code lasts $CODE_HOURS hours; for a new one run:  $PRIMAL_ROOT/bin/primal_setup code"
 }
 
 fLogins()
@@ -461,143 +527,347 @@ echo "Checking the database logins"
 
 }
 
-fSetup()
+#The AD settings in config.php, asked for here so that only root can say which server gets the users' passwords.
+fAskAd()
 {
-	local NOWEB=$1 NEW=0
-	systemctl cat mariadb.service >/dev/null 2>&1 || fDie "MariaDB isn't installed.  Run:  dnf install mariadb-server   then run this again."
-	systemctl enable mariadb.service >/dev/null 2>&1
-	systemctl start mariadb.service || fDie "MariaDB did not start: see systemctl status mariadb."
-	mysql -e "SELECT 1;" >/dev/null || fDie "Cannot log in to MariaDB (as root, or with /root/.my.cnf)."
-	[ -n "$(mysql -N -B -e "SHOW DATABASES LIKE 'primal';")" ] || NEW=1
-	fClearOld
-
-	echo "Creating or upgrading the databases (primal, mirth_primal, primpsg)"
-	#primal_db creates them on a new server.  On an existing one it compares their layout version (DBVER) with
-	#install.sql's: the same, and it changes nothing; otherwise it backs them up and applies the missing steps.
-	"$PRIMAL_ROOT/bin/primal_db" upgrade "$PRIMAL_ROOT/share/install.sql" || fDie "The database upgrade failed (see above)."
-	if [ $NEW -eq 1 ]
+	#C: so that A-Z below means those letters only, whatever the server's language.
+	local LC_ALL=C DOMAIN SHORT BASE SERVER CA V
+	[ -e "$PRIMAL_WEB_CONF" ] || return
+	echo
+	echo "Users can log in with their Active Directory (AD) password.  Each one still needs a PRIMAL account."
+	if [ ! -t 0 ] || ! fAskYesNo "Set up AD logins now?" PRIMAL_AD
 	then
-		#Waiting to be set up, from here until the setup is finished: a run that stops half way isn't taken for a
-		#server already set up, and nobody can log in with the default password meanwhile.
-		mysql -e "INSERT INTO primal.config (conf_name, conf_value) VALUES ('setup_code', 'none yet');" || fDie "Could not write to the new database."
-	fi
-	fPending && FRESH=1
-	fLogins
-	fStartWeb
-	if fPending && [ $NOWEB -eq 0 ] && [ -e "$PRIMAL_WEB_CONF" ]
-	then
-		fNewCode
-		fFirewallNote
+		echo "  Not set up.  The settings are in $PRIMAL_WEB_CONF (see $PRIMAL_ROOT/share/README.rpm, \"AD logins\")."
 		return
 	fi
+	while :
+	do
+		read -r -p "  AD domain, such as example.com: " DOMAIN || exit 1
+		[[ "$DOMAIN" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$ ]] && break
+		echo "  That can't be used."
+	done
+	V=${DOMAIN%%.*}; V=${V^^}; V=${V:0:15}
+	while :
+	do
+		read -r -p "  Its short name [$V]: " SHORT || exit 1
+		SHORT=${SHORT:-$V}
+		[[ "$SHORT" =~ ^[A-Za-z0-9._-]{1,15}$ ]] && break
+		echo "  It must be 1 to 15 letters, digits, dots, dashes or underscores."
+	done
+	V="DC=${DOMAIN//./,DC=}"
+	while :
+	do
+		read -r -p "  Base DN [$V]: " BASE || exit 1
+		BASE=${BASE:-$V}
+		[[ "$BASE" =~ ^[A-Za-z]+=[A-Za-z0-9\ ._-]+(,[A-Za-z]+=[A-Za-z0-9\ ._-]+)*$ ]] && break
+		echo "  It must be like DC=example,DC=com."
+	done
+	while :
+	do
+		read -r -p "  Domain controllers, as in their certificates, with spaces between them [found through the domain]: " SERVER || exit 1
+		[[ "$SERVER" =~ ^([A-Za-z0-9._-]+(:[0-9]{1,5})?( [A-Za-z0-9._-]+(:[0-9]{1,5})?)*)?$ ]] && break
+		echo "  They must be names, such as dc1.example.com, without ldap://."
+	done
+	while :
+	do
+		read -r -p "  File with the CA certificate that signed theirs [this server trusts it already]: " CA || exit 1
+		[ -n "$CA" ] || break
+		if [[ "$CA" =~ ^/[A-Za-z0-9._/-]+$ ]] && runuser -u apache -- test -r "$CA"
+		then
+			break
+		fi
+		echo "  The web server can't read that file.  It must be a full path, readable by everyone."
+	done
+	fSetWebConf LDAPDomain "$DOMAIN" && fSetWebConf LDAPDN "$DOMAIN" && fSetWebConf LDAPShortName "$SHORT" && fSetWebConf LDAPBaseDN "$BASE" \
+		&& fSetWebConf LDAPServer "$SERVER" && fSetWebConf LDAPCACert "$CA" || fDie "Could not write $PRIMAL_WEB_CONF."
+	fLog "AD logins set up for $DOMAIN (domain controllers: ${SERVER:-the domain})"
+	echo "  AD logins are set up for $DOMAIN (in $PRIMAL_WEB_CONF)."
+	rpm -q php-ldap >/dev/null 2>&1 || echo "  WARNING:  AD logins need php-ldap:  dnf install php-ldap"
+	if [ "$(getsebool httpd_can_connect_ldap 2>/dev/null)" == "httpd_can_connect_ldap --> off" ]
+	then
+		echo "  WARNING:  SELinux doesn't let the web server reach AD yet:  setsebool -P httpd_can_connect_ldap on"
+	fi
+}
+
+#Why password $1 can't be used, or nothing.  The web pages' rules (functions.php fPasswordProblem).
+fPasswordProblem()
+{
+	local LC_ALL=C
+	if [ ${#1} -lt 8 ] || ! [[ "$1" =~ [A-Z] ]] || ! [[ "$1" =~ [0-9] ]]
+	then
+		echo "It must be at least 8 characters, with a capital letter and a number."
+	elif [ ${#1} -gt 72 ]
+	then
+		echo "It can be at most 72 characters."
+	elif [ "${1,,}" == "primal" ]
+	then
+		echo "It can't be primal."
+	fi
+}
+#Asks for the primal account's password, and makes the account, or sets the password of the one there and turns it on.
+fPrimalAccount()
+{
+	local PW="${PRIMAL_PASSWORD:-}" PW2 WHYNOT HASH LC
+	if [ -n "$PW" ]
+	then
+		WHYNOT=$(fPasswordProblem "$PW")
+		[ -z "$WHYNOT" ] || fDie "PRIMAL_PASSWORD can't be used.  $WHYNOT"
+	else
+		[ -t 0 ] || fDie "Run this in a terminal: it asks for the primal account's password."
+		echo "Choose a password for primal, PRIMAL's administrator account: at least 8 characters, with a capital"
+		echo "letter and a number."
+		for LC in 1 2 3 4 5
+		do
+			read -r -s -p "Password: " PW || exit 1
+			echo
+			WHYNOT=$(fPasswordProblem "$PW")
+			if [ -n "$WHYNOT" ]
+			then
+				echo "$WHYNOT"
+				PW=""
+				continue
+			fi
+			read -r -s -p "Password again: " PW2 || exit 1
+			echo
+			[ "$PW" != "$PW2" ] || break
+			echo "They aren't the same."
+			PW=""
+		done
+		[ -n "$PW" ] || fDie "The primal account has no password yet.  Run this again."
+	fi
+	#SHA-512 crypt; the web pages store it again their own way at the first login.
+	HASH=$(printf '%s\n' "$PW" | openssl passwd -6 -stdin) && [[ "$HASH" == \$6\$* ]] || fDie "Could not hash the password."
+	#The second one is for a database that isn't upgraded yet.
+	echo "INSERT INTO primal.user (loginid, login_sec_level, username, active, password, rec_sec) VALUES ('primal', 255, 'primal', 1, '$HASH', '')
+		ON DUPLICATE KEY UPDATE password = '$HASH', active = 1, login_sec_level = 255, ad_user = 0, failed_logins = 0, lockouts = 0, locked_until = NULL;" | mysql 2>/dev/null \
+	|| echo "INSERT INTO primal.user (loginid, login_sec_level, username, active, password, rec_sec) VALUES ('primal', 255, 'primal', 1, '$HASH', '')
+		ON DUPLICATE KEY UPDATE password = '$HASH', active = 1, login_sec_level = 255;" | mysql \
+		|| fDie "The primal account could not be written to the database."
+	fLog "the primal account's password was set"
+	mysql -e "INSERT INTO primal.audit_log (tevent, servername, loginid, ip, action, puid, pid, accn, detail)
+		VALUES (NOW(), '$(fServerName)', 'primal', '', 'password', '', '', '', 'set with primal_setup by the Linux user $(fSqlQ "$WHO")');" 2>/dev/null
+	echo "The primal account is ready."
+}
+
+#----- A new server -----
+fServerStep()
+{
+	fIsNew || fDie "This server is set up already."
+	[ "$(fState database)" == "ok" ] || fDie "Run $TOOL first."
+	fStep server
 	if [ -n "$(fServerName)" ]
 	then
 		echo "This server's name is $(fServerName) (SERVERNAME in $PRIMAL_DB_FILE)."
 	else
 		fAskServerName
 	fi
+	echo
+	echo "The encryption key for archived studies"
 	fKeyStep
-	fMoveOld
-	fStartServer || fDie "Fix that, then run this again."
-	mysql -e "DELETE FROM primal.config WHERE conf_name IN ($SETUP_ROWS);"
-	if [ $FRESH -eq 1 ]
-	then
-		echo "PRIMAL is set up.  Log in at https://$(hostname)/primal/ (username and password primal/primal; it asks for a"
-		echo "new password at the first login), then add receivers and destinations in Setup."
-		fFirewallNote
-	else
-		echo "PRIMAL is up to date."
-	fi
+	fAskAd
+	fStartWeb
+	fStepDone
+}
+fFinishStep()
+{
+	fIsNew || fDie "This server is set up already.  To change the primal account's password:  $TOOL password"
+	[ "$(fState server)" == "ok" ] || fDie "Run  $TOOL server  first."
+	fStep finish
+	fSetVersionDone
+	fStartServer || fDie "prim_server isn't running (see above).  Fix that, then run this again."
+	fPrimalAccount
+	fStepDone
+	#The setup page is closed, and the login page open, from here on.
+	fSetState KIND done
+	mysql -e "DELETE FROM primal.config WHERE conf_name LIKE 'setup\\_%';"
+	fFirewallNote
 	fMailNote
+	echo "PRIMAL is set up.  Log in as primal at https://$(hostname)/primal/"
 }
 
-fFinish()
+#----- An upgrade -----
+fScriptsStep()
 {
-	#C: so that A-Z below means those letters only, whatever the server's language.
-	local LC_ALL=C NAME CURRENT USEAD ADDOMAIN="" ADSHORT="" ADBASE="" ADSERVER="" ADCA=""
-	[ $# -eq 0 ] || fDie "finish takes no options: it uses the answers given on the setup page."
-	mysql -e "SELECT 1 FROM primal.config LIMIT 1;" >/dev/null 2>&1 || fDie "There is no PRIMAL database yet: run $PRIMAL_ROOT/bin/primal_setup first."
-	fPending || fDie "This server isn't waiting for the setup page: PRIMAL is set up already."
-	[ "$(mysql -N -B -e "SELECT active FROM primal.user WHERE loginid = 'primal';")" == "1" ] \
-		|| fDie "The primal account has no password yet.  Do the setup page's step 3 first, then run this again."
-	#The answers were typed into a web page, so each one is checked here before it is shown or used (and a bad one
-	#isn't shown), and nothing is changed until the person running this has seen them and said yes.  They are read
-	#once: what was shown is what is written.
-	CURRENT=$(fServerName)
-	NAME=${CURRENT:-$(fConfig setup_name)}
-	[ -n "$NAME" ] || fDie "This server has no name yet.  Do the setup page's step 3 first, then run this again."
-	fNameOK "$NAME" || fDie "The server's name can't be used: go back to the setup page's step 3.  It must be 1 to 64 letters, digits, '.', '-' or '_', and not localhost."
-	USEAD=$(fConfig setup_ad)
-	case "$USEAD" in
-		yes)
-			ADDOMAIN=$(fConfig setup_ad_domain); ADSHORT=$(fConfig setup_ad_short); ADBASE=$(fConfig setup_ad_base)
-			ADSERVER=$(fConfig setup_ad_server); ADCA=$(fConfig setup_ad_ca)
-			local BAD="can't be used: go back to the setup page's step 5."
-			[[ "$ADDOMAIN" =~ ^[A-Za-z0-9.-]{1,255}$ ]] || fDie "The AD domain $BAD"
-			[[ "$ADSHORT" =~ ^[A-Za-z0-9._-]{1,15}$ ]] || fDie "The AD short name $BAD"
-			[[ "$ADBASE" =~ ^[A-Za-z]+=[A-Za-z0-9\ ._-]+(,[A-Za-z]+=[A-Za-z0-9\ ._-]+)*$ ]] || fDie "The AD base DN $BAD"
-			[[ "$ADSERVER" =~ ^([A-Za-z0-9._-]+(:[0-9]{1,5})?( [A-Za-z0-9._-]+(:[0-9]{1,5})?)*)?$ ]] || fDie "The list of domain controllers $BAD"
-			[[ "$ADCA" =~ ^(/[A-Za-z0-9._/-]+)?$ ]] || fDie "The CA certificate's path $BAD"
-			[ -z "$ADCA" ] || runuser -u apache -- test -r "$ADCA" || fDie "The web server can't read $ADCA.  Put the CA certificate there first (readable by everyone), then run this again."
-			[ -e "$PRIMAL_WEB_CONF" ] || fDie "$PRIMAL_WEB_CONF is missing: is primal-web installed?"
-			;;
-		no) ;;
-		*) fDie "The AD logins question isn't answered yet.  Do the setup page's step 5 first, then run this again." ;;
-	esac
-
-	echo "The answers from the setup page:"
-	echo "  Server name:          $NAME${CURRENT:+ (already set)}"
-	if [ "$USEAD" == "yes" ]
+	local MISSING NAME FROM
+	fStep scripts
+	MISSING=$(fMissingScripts)
+	fSetState SCRIPTS "$MISSING"
+	if [ -n "$MISSING" ]
 	then
-		echo "  AD logins:            yes"
-		echo "    Domain:             $ADDOMAIN"
-		echo "    Short name:         $ADSHORT"
-		echo "    Base DN:            $ADBASE"
-		echo "    Domain controllers: ${ADSERVER:-(found through the domain name)}"
-		echo "    CA certificate:     ${ADCA:-(one this server trusts already)}"
+		echo "Rules on this server run these scripts, which must be in $SCRIPT_DIR and executable:"
+		while IFS=: read -r NAME FROM
+		do
+			if [ -n "$FROM" ]
+			then
+				echo "  $NAME   (now $FROM)"
+			else
+				echo "  $NAME   (not found here: use your own copy)"
+			fi
+		done <<< "$MISSING"
+		echo "For each one, for example:"
+		NAME=${MISSING%%:*}; FROM=${MISSING%%$'\n'*}; FROM=${FROM#*:}
+		echo "    mkdir -p $SCRIPT_DIR"
+		echo "    cp ${FROM:-<your copy of $NAME>} $SCRIPT_DIR/$NAME"
+		echo "    chmod 755 $SCRIPT_DIR/$NAME"
+		fDie "Scripts are missing from $SCRIPT_DIR.  Copy them there, then run  $TOOL scripts  again."
+	fi
+	echo "The scripts this server's rules run are all in $SCRIPT_DIR."
+	fStepDone
+}
+fMoveStep()
+{
+	case "$(fState scripts)" in ok|none) ;; *) fDie "Run  $TOOL scripts  first: moving also removes the old scripts." ;; esac
+	fStep move
+	if fMoveNeeded
+	then
+		echo "Moving this server's studies from /home/dicom to /var/opt/primal (on another disk this can take a while)"
+		bash "$PRIMAL_ROOT/share/migrate_layout.bash" --yes || fDie "The studies could not all be moved (see above).  Fix that, then run  $TOOL move  again."
 	else
-		echo "  AD logins:            no (the AD settings in $PRIMAL_WEB_CONF are left as they are)"
+		echo "This server has no studies in /home/dicom; nothing to move."
 	fi
-	fAskYesNo "Write these settings and start PRIMAL?" PRIMAL_CONFIRM || fDie "Nothing was changed.  To change an answer, go back to the setup page; then run this again."
+	fStepDone
+}
+#scripts and move only apply to an upgrade that isn't finished, after its first step.
+fUpgradeStep()
+{
+	[ "$(fState KIND)" == "upgrade" ] && [ "$(fState database)" == "ok" ] && [ "$(fState VERSION)" == "$VERSION" ] || fDie "Run $TOOL first."
+	"$1"
+	fNextStep
+}
+fNextStep()
+{
+	case "$(fState scripts)" in
+		ok|none) ;;
+		*) echo "Next: copy this server's rule scripts to $SCRIPT_DIR.  The upgrade page shows how (log in as primal)."; return ;;
+	esac
+	case "$(fState move)" in
+		ok|none) ;;
+		*) echo "Next:  $TOOL move"; return ;;
+	esac
+	echo "Go back to the upgrade page (log in as primal at https://$(hostname)/primal/), click Next, then Finish."
+}
 
-	[ -n "$CURRENT" ] || fWriteServerName "$NAME"
-	if [ "$USEAD" == "yes" ]
+#----- The first step of both -----
+fSetup()
+{
+	local NOWEB=$1 KIND=upgrade PENDING=0
+	systemctl cat mariadb.service >/dev/null 2>&1 || fDie "MariaDB isn't installed.  Run:  dnf install mariadb-server   then run this again."
+	systemctl enable mariadb.service >/dev/null 2>&1
+	systemctl start mariadb.service || fDie "MariaDB did not start: see systemctl status mariadb."
+	mysql -e "SELECT 1;" >/dev/null || fDie "Cannot log in to MariaDB (as root, or with /root/.my.cnf)."
+	#New until its last step: a run that stops half way isn't taken for a server already set up.  (setup_code is what
+	#6.01 kept in the database for a setup under way.)
+	if fIsNew || [ -z "$(mysql -N -B -e "SHOW DATABASES LIKE 'primal';")" ] || [ -n "$(fConfig setup_code)" ]
 	then
-		fSetWebConf LDAPDomain "$ADDOMAIN" && fSetWebConf LDAPDN "$ADDOMAIN" && fSetWebConf LDAPShortName "$ADSHORT" && fSetWebConf LDAPBaseDN "$ADBASE" \
-			&& fSetWebConf LDAPServer "$ADSERVER" && fSetWebConf LDAPCACert "$ADCA" || fDie "Could not write $PRIMAL_WEB_CONF."
-		echo "AD logins are set up for $ADDOMAIN (in $PRIMAL_WEB_CONF)."
-		rpm -q php-ldap >/dev/null 2>&1 || echo "WARNING:  AD logins need php-ldap:  dnf install php-ldap"
-		if [ "$(getsebool httpd_can_connect_ldap 2>/dev/null)" == "httpd_can_connect_ldap --> off" ]
-		then
-			echo "WARNING:  SELinux doesn't let the web server reach AD yet:  setsebool -P httpd_can_connect_ldap on"
-		fi
+		KIND=new
 	fi
-	fHaveKey || echo "  There is no encryption key, so sends to Archive destinations will fail.  To make one:  $PRIMAL_ROOT/bin/primal_setup key"
+	if [ "$KIND" == "upgrade" ]
+	then
+		! fUpgradePending || PENDING=1
+		#Another version than last time: its steps start over.
+		[ "$(fState VERSION)" == "$VERSION" ] && [ "$(fState KIND)" == "upgrade" ] || : > "$PRIMAL_STATE"
+	fi
+	fSetState KIND $KIND
+	fSetState VERSION "$VERSION"
+	fStep database
+	if [ $PENDING -eq 1 ]
+	then
+		#It lets what it is doing finish first.
+		systemctl stop prim_server.service || fDie "prim_server did not stop: see systemctl status prim_server."
+	fi
+	fClearOld
+
+	echo "Creating or upgrading the databases (primal, mirth_primal, primpsg)"
+	#primal_db creates them on a new server.  On an existing one it compares their layout version (DBVER) with
+	#install.sql's: the same, and it changes nothing; otherwise it backs them up and applies the missing steps.
+	"$PRIMAL_ROOT/bin/primal_db" upgrade "$PRIMAL_ROOT/share/install.sql" || fDie "The database upgrade failed (see above)."
+	! fIsNew || FRESH=1
+	fLogins
+	if fIsNew
+	then
+		fStartWeb
+		fStepDone
+		if [ $NOWEB -eq 1 ]
+		then
+			fServerStep
+			fFinishStep
+			return
+		fi
+		fFirewallNote
+		echo "The databases are ready.  Go back to the setup page and click Next, or open  https://$(hostname)/primal/"
+		return
+	fi
+
+	if [ -n "$(fServerName)" ]
+	then
+		echo "This server's name is $(fServerName) (SERVERNAME in $PRIMAL_DB_FILE)."
+	else
+		fAskServerName
+		! fUpgradePending || PENDING=1
+	fi
+	fKeyStep
 	fStartWeb
-	fStartServer || fDie "Fix that, then run this again."
-	#The setup page is closed, and the login page open, from here on.
-	mysql -e "DELETE FROM primal.config WHERE conf_name IN ($SETUP_ROWS);"
-	fMailNote
-	echo "PRIMAL is set up.  Go back to the setup page and click Next, or log in at https://$(hostname)/primal/"
+	if [ $PENDING -eq 0 ]
+	then
+		fStepDone
+		fSetState KIND done
+		fStartServer || fDie "prim_server isn't running (see above).  Fix that, then run this again."
+		echo "PRIMAL is up to date."
+		fMailNote
+		return
+	fi
+	#Started at boot, once the upgrade is finished.
+	systemctl enable prim_server.service >/dev/null 2>&1
+	MISSING=$(fMissingScripts)
+	fSetState SCRIPTS "$MISSING"
+	[ -n "$MISSING" ] && fSetState scripts needed || fSetState scripts none
+	fMoveNeeded && fSetState move needed || fSetState move none
+	fStepDone
+	if [ $NOWEB -eq 1 ]
+	then
+		[ "$(fState scripts)" == "none" ] || fScriptsStep
+		[ "$(fState move)" == "none" ] || fMoveStep
+		fSetVersionDone
+		fSetState KIND done
+		fLog "the upgrade to PRIMAL $VERSION is finished (--no-web)"
+		fStartServer || fDie "prim_server isn't running (see above).  Fix that, then run this again."
+		echo "PRIMAL is upgraded to $VERSION."
+		fMailNote
+		return
+	fi
+	echo "The databases are up to date."
+	fNextStep
 }
 
 case "${1:-}" in
-	-h|--help|help) sed -n '5,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h|--help|help) sed -n '5,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
-[ "$(id -u)" -eq 0 ] || fDie "Run this as root (sudo $PRIMAL_ROOT/bin/primal_setup)."
+[ "$(id -u)" -eq 0 ] || fDie "Run this as root (sudo $TOOL)."
 [ -e "$PRIMAL_DB_FILE" ] || fDie "$PRIMAL_DB_FILE is missing: is primal-server installed?"
+VERSION=$(fInstalled)
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fDie "/etc/primal/primal.version is missing: install the primal-server package again."
 FRESH=0
+fNeedDb() { mysql -e "SELECT 1 FROM primal.config LIMIT 1;" >/dev/null 2>&1 || fDie "There is no PRIMAL database yet: run $TOOL first."; }
 case "${1:-}" in
 	"") fSetup 0 ;;
 	--no-web) fSetup 1 ;;
-	code)
-		fPending || fDie "This server isn't waiting for the setup page, so there is no code to give."
-		fNewCode
+	server)
+		fNeedDb
+		fServerStep
+		echo "Go back to the setup page and click Next."
+		;;
+	finish) fNeedDb; fFinishStep ;;
+	scripts) fNeedDb; fUpgradeStep fScriptsStep ;;
+	move) fNeedDb; fUpgradeStep fMoveStep ;;
+	password)
+		fNeedDb
+		! fIsNew || fDie "This server is still being set up: its last step, $TOOL finish, makes the primal account."
+		fPrimalAccount
 		;;
 	key)
-		mysql -e "SELECT 1 FROM primal.config LIMIT 1;" >/dev/null 2>&1 || fDie "There is no PRIMAL database yet: run $PRIMAL_ROOT/bin/primal_setup first."
+		fNeedDb
 		fHaveKey || fMakeKey
 		;;
-	finish) shift; fFinish "$@" ;;
-	*) fDie "Unknown command '$1'.  See $PRIMAL_ROOT/bin/primal_setup --help" ;;
+	*) fDie "Unknown command '$1'.  See $TOOL --help" ;;
 esac
+exit 0

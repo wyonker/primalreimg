@@ -1,12 +1,12 @@
 PRIMAL Reimagined (PRIMAL-RE) from RPM packages
-Version 1.03.00, 2026-12-29
+Version 1.04.00, 2026-12-30
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  The DICOM programs
                  PRIMAL runs.  PRIMAL isn't tied to this version (the one it is tested with): it uses the first
                  complete DCMTK of /opt/primal/bin, /usr/local/bin and /usr/bin (primal.log says which), so a
                  server with its own DCMTK can do without this package.
-  primal-server  prim_server (/opt/primal/bin), script rules (/opt/primal/scripts), the prim_server
+  primal-server  prim_server (/opt/primal/bin), script rules (/usr/local/primal), the prim_server
                  service, /etc/primal, study folders in /var/opt/primal, logs in /var/log/primal.
   primal-web     The web pages in /usr/share/primal/web (served at /primal by /etc/httpd/conf.d/primal.conf),
                  their settings in /etc/primal/config.php, and the sudo rule that lets them start, stop
@@ -56,20 +56,21 @@ New server
        firewall-cmd --permanent --add-service=https
        firewall-cmd --reload
   5. Open https://<server>/primal/ in a browser and follow the setup page.  It never runs anything as
-     root: it shows each command to run on the server.  The first one creates the databases and prints
-     the code the page asks for:
-       /opt/primal/bin/primal_setup
-     The page then asks for the server's name, the primal account's password and email address, whether
-     to make the encryption key, and the AD settings.  Its last command shows the answers, asks for a
-     yes, writes the settings and starts PRIMAL.  Until then nobody can log in.
-  6. Log in as primal and add receivers and destinations in Setup.  Then tick each receiver, under
-     Receiver Access on Edit User, for every user who may see its studies, primal too.  Folders default to
-     /var/opt/primal.  The packages open no firewall ports: open each receiver's DICOM port:
+     root: it shows each command to run on the server, and goes on once it has worked:
+       /opt/primal/bin/primal_setup          creates the databases and their logins
+       /opt/primal/bin/primal_setup server   asks for the server's name, whether to make the encryption
+                                             key, and the AD settings
+       /opt/primal/bin/primal_setup finish   starts PRIMAL and asks for the primal account's password
+     There are no users before the last one, so until then nobody can log in.
+  6. Log in as primal, give its email address, and add receivers and destinations in Setup.  Then tick
+     each receiver, under Receiver Access on Edit User, for every user who may see its studies, primal
+     too.  Folders default to /var/opt/primal.  The packages open no firewall ports: open each receiver's DICOM port:
        firewall-cmd --permanent --add-port=104/tcp
        firewall-cmd --reload
-  Without the setup page:  /opt/primal/bin/primal_setup --no-web  asks for the server's name and the key
-  (or takes PRIMAL_SERVERNAME=<name> and PRIMAL_CREATE_KEY=yes or no).  Then log in as primal / primal,
-  which asks for a new password at once.  primal_setup --help lists the rest.
+  Without the setup page:  /opt/primal/bin/primal_setup --no-web  does all of it in the terminal (or takes
+  PRIMAL_SERVERNAME=<name>, PRIMAL_CREATE_KEY=yes or no and PRIMAL_PASSWORD=<password>).  primal_setup --help
+  lists the rest.
+  Forgot the primal account's password, or turned the account off?  /opt/primal/bin/primal_setup password
 
   What primal_setup sets up
   Two database logins, so the web pages can be locked out on their own
@@ -91,7 +92,8 @@ The web server's certificate
   front of the server does the https, see PRIMAL_HTTPS_PROXY in /etc/httpd/conf.d/primal.conf.
 
 AD logins
-  They need php-ldap, and use LDAPS (port 636) with the certificate checked.  In /etc/primal/config.php:
+  They need php-ldap, and use LDAPS (port 636) with the certificate checked.  primal_setup asks for the
+  settings on a new server; they are in /etc/primal/config.php, which only root can change:
        $LDAPServer     the domain controller's name as in its certificate, such as "dc1.example.com"
                        (several with spaces between them; empty: $LDAPDomain is used)
        $LDAPCACert     the file with the CA certificate that signed it, if the server doesn't trust that CA
@@ -100,29 +102,46 @@ AD logins
   To test the connection (add -CAfile <file> when $LDAPCACert is used); it must say "Verification: OK":
        openssl s_client -connect dc1.example.com:636 -verify_hostname dc1.example.com -brief </dev/null
   With SELinux enforcing, the web server also needs:  setsebool -P httpd_can_connect_ldap on
+  Each user needs a PRIMAL account with AD User ticked: AD isn't asked about any other name, and PRIMAL keeps no
+  password for them.  The primal account is always a local one.
   When it doesn't work, PHP's error log says why.
 
+Script rules
+  Your own scripts go in /usr/local/primal, on every server whose receivers use them.  Script rules run from no
+  other folder, and PRIMAL never makes it or puts anything in it:
+       mkdir -p /usr/local/primal
+       install -m 755 <your script> /usr/local/primal/<name>.bash
+  A script rule can't be saved until its script is there, is executable and its name ends in .bash.
+
 Server with a PRIMAL from before the packages
-  Install the packages as on a new server (steps 2 and 3), then run:
+  Install the packages as on a new server (steps 2 to 4), then run:
        /opt/primal/bin/primal_setup
-  It stops and removes the old services and scripts (/opt/primal/share/install.bash), upgrades the database,
-  and moves the studies from /home/dicom to /var/opt/primal (/opt/primal/share/migrate_layout.bash; what it
-  did is in /var/log/primal/migrate_layout.log).  On another disk the studies are copied, checked and only then
-  removed, which can take a while.  Web users' receiver access is by receiver id (conf_rec): check each
+  It stops and removes the old services and scripts (/opt/primal/share/install.bash) and upgrades the database.
+  Then log in as primal at https://<server>/primal/: the upgrade page shows the rest, which is copying your rule
+  scripts to /usr/local/primal and moving the studies from /home/dicom to /var/opt/primal
+  (/opt/primal/share/migrate_layout.bash; what it did is in /var/log/primal/migrate_layout.log).  On another
+  disk the studies are copied, checked and only then removed, which can take a while.  Web users' receiver access is by receiver id (conf_rec): check each
   user's receivers in Setup afterwards.
 
 Updates
   Download the new packages for the server's release and install them from that folder:
        dnf upgrade ./primal-*.rpm
-       /opt/primal/bin/primal_setup
-  primal_setup brings the databases up to date, checks the database logins and starts everything.  In
-  detail:
-  This restarts prim_server.  primal.db, config.php, the sudo rule and DCMTK's .cfg files keep local
-  changes (a changed packaged version is saved next to them as .rpmnew).
-  Then bring the databases up to date (CHANGELOG.md in the PRIMAL source says which updates change
-  them; running it when nothing changed is harmless):
+  Then log in to PRIMAL as primal.  The page says what is new and whether there is anything to do:
+    Nothing to do    prim_server restarted with the new version already.  Click OK.
+    Steps to do      the versions listed in /opt/primal/share/versions.conf (CHANGELOG.md says so too), also when
+                     you skip over one.  prim_server doesn't run, and only primal can log in, until the steps are
+                     done.  The page shows each command to run on the server, and Finish starts prim_server.
+                     Studies that were waiting carry on then.
+  When the pages or the database login don't work, the first command is always  /opt/primal/bin/primal_setup
+  Without the web pages:  /opt/primal/bin/primal_setup --no-web  does all the steps in the terminal.
+  The log of who ran what is /var/log/primal/primal_setup.log.
+  Before it stops, prim_server lets the studies that are coming in finish, for up to 10 minutes (from 6.02.00; to
+  upgrade an older version, pick a time when nothing is being received).
+  primal.db, config.php, the sudo rule and DCMTK's .cfg files keep local changes (a changed packaged version is
+  saved next to them as .rpmnew).
+  primal_setup brings the databases up to date with
        primal_db upgrade
-  It compares the database's layout version (DBVER) with the new packages'.  When they are the same
+  which compares the database's layout version (DBVER) with the new packages'.  When they are the same
   it does nothing.  Otherwise it stops prim_server (and Mirth Connect), backs up the three databases,
   applies only the changes needed (ALTER TABLE, one step per DBVER, from /opt/primal/share/db) and
   starts them again.  Add --no-backup to skip the backup.  If a step fails it stops there: fix the
@@ -146,7 +165,8 @@ Encrypted files
 Email
   PRIMAL emails the primal account's address (which it must have: it is asked for at primal's login,
   and can be changed on Setup User, Edit User).  It sends:
-       access requests       an AD user with no PRIMAL account asks for one (Setup User lists them)
+       access requests       someone with no PRIMAL account asks for one (Setup User lists them); PRIMAL
+                             doesn't check who it is
        disk                  PRIMAL stopped because a disk is full, and when it carries on
        failed sends          a send gave up after its last retry (at most one email every 30 minutes);
                              per destination: "Email when a send gives up" on it in Setup

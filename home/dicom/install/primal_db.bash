@@ -1,11 +1,11 @@
 #!/bin/bash
-#Version 1.01.01
-#2026-12-28
+#Version 1.01.02
+#2026-12-30
 # Author:  Will Yonker
 # License: AGPL 3.0 or later (see LICENSE)
 #
 # Creates, upgrades, backs up and restores PRIMAL's databases: primal, mirth_primal (HL7 results) and
-# primpsg (the key images get_key_image.bash has made).  Installed as /opt/primal/bin/primal_db.
+# primpsg (key images made by a script rule).  Installed as /opt/primal/bin/primal_db.
 #
 #   primal_db upgrade [--no-backup] [install.sql]
 #                                    bring the databases to the current layout one step at a time

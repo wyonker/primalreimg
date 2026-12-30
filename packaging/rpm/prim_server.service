@@ -1,9 +1,10 @@
 # PRIMAL Server (packaged by primal-server).
-# prim_server stops cleanly on SIGTERM: it stops its storescp listeners and lets each thread finish its
-# current step.  KillMode=mixed sends SIGTERM to prim_server only, so it can do that itself; anything still
-# running after TimeoutStopSec (longer than the 10-minute script-rule timeout) is killed.
+# prim_server stops cleanly on SIGTERM: it stops its storescp listeners, lets each thread finish its current step,
+# and waits up to 10 minutes for studies still coming in.  KillMode=mixed sends SIGTERM to prim_server only, so it can
+# do that itself; anything still running after TimeoutStopSec (longer than those 10 minutes, and than the 10-minute
+# script-rule timeout) is killed.
 # It is started again by itself if it stops unexpectedly, but not when it refused to start because a receiver's folder
-# or DCMTK is missing (exit status 78): an administrator starts it once that is fixed.
+# or DCMTK is missing, or an upgrade isn't finished (exit status 78): an administrator starts it once that is fixed.
 [Unit]
 Description=PRIMAL Server
 Wants=network-online.target

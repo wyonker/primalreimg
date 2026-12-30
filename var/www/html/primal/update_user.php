@@ -1,7 +1,7 @@
 <?php
 	//License: AGPL 3.0 or later (see LICENSE)
-	//Version 1.01.10
-	//2026-12-28
+	//Version 1.01.11
+	//2026-12-30
 	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
 	//and study-list columns.
     session_start();
@@ -141,10 +141,12 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			if(strcasecmp($_SESSION['orig_loginid'], 'primal') == 0) {
 				$query .= ", email = " . fQ($_POST['add_email']);
 			}
-			//Made an AD user: its local password goes (AD checks the password now).
-			if((int)$_POST['add_ad_user'] == 1 && (int)($rowOrig['ad_user'] ?? 0) == 0) {
+			//PRIMAL keeps no password for an AD user (AD checks it).
+			if((int)$_POST['add_ad_user'] == 1) {
 				$query .= ", password = ''";
-				write_to_log("User " . $_SESSION['orig_loginid'] . " made an AD user by " . $_SESSION['loginid'] . ".");
+				if((int)($rowOrig['ad_user'] ?? 0) == 0) {
+					write_to_log("User " . $_SESSION['orig_loginid'] . " made an AD user by " . $_SESSION['loginid'] . ".");
+				}
 			}
 			//Unlock: the account takes logins again now (a lockout after failed logins, functions.php).
 			if(isset($_POST['unlock'])) {

@@ -1,6 +1,6 @@
 -- License: AGPL 3.0 or later (see LICENSE)
--- Version 1.17.01
--- 2026-12-28
+-- Version 1.18.00
+-- 2026-12-30
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
 --
@@ -114,12 +114,18 @@ create table access_request (loginid varchar(36) not null primary key,
 	username varchar(64) not null default '',
 	email varchar(254) not null default '',
 	note varchar(500) not null default '',
+	ip varchar(45) not null default '',
 	status tinyint(1) not null default 0,
 	trequest datetime not null,
 	tdecided datetime null default null,
 	decided_by varchar(36) not null default '',
 	reason varchar(500) not null default '',
 	index status (status));
+create table access_try (id bigint(10) UNSIGNED not null AUTO_INCREMENT primary key,
+	loginid varchar(36) not null default '',
+	ip varchar(45) not null default '',
+	ttry datetime not null,
+	index loginid (loginid), index ip (ip), index ttry (ttry));
 create table mail_queue (id bigint(10) UNSIGNED not null AUTO_INCREMENT,
 	kind varchar(32) not null,
 	subject varchar(200) not null,
@@ -346,6 +352,10 @@ create table server (server_id int(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	start_error_at datetime,
 	primary key (servername),
 	unique key machine_id (machine_id));
+create table server_version (servername varchar(64) not null primary key,
+	version_done varchar(16) not null default '',
+	version_seen varchar(16) not null default '',
+	tdone datetime null default null);
 create table conf_rec (conf_rec_id bigint(20) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	conf_name varchar(64) not null default 'default',
 	conf_server varchar(128) not null default 'localhost',
@@ -457,7 +467,7 @@ create table procedure_matching	(procedure_id int(10) UNSIGNED UNIQUE not null A
 	study_description varchar(256),
 	body_part varchar(64)
 	);
-insert into user (loginid, login_sec_level, username, active, password, rec_sec) values('primal', '255', 'primal', '-1', 'cHJpbWFs', '');
+-- No users: primal_setup makes the primal account, with a password typed in there, as its last step.
 insert into page_columns (id, name, dorder) values(1, 'Start Receive', 1);
 insert into page_columns (id, name, dorder) values(2, 'Patient Name', 2);
 insert into page_columns (id, name, dorder) values(3, 'Patient ID', 3);
@@ -488,7 +498,7 @@ insert into config (conf_name, conf_value) values ('disk_resume_pct', '90');
 insert into config (conf_name, conf_value) values ('disk_prune_pct', '80');
 insert into config (conf_name, conf_value) values ('disk_override', '0');
 insert into config (conf_name, conf_value) values ('audit_keep_years', '10');
-insert into config (conf_name, conf_value) values ('DBVER', '20');
+insert into config (conf_name, conf_value) values ('DBVER', '21');
 INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
 INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = '1', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;

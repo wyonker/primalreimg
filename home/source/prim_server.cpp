@@ -23,6 +23,7 @@ With a large chunck of stuff now being in the DB, let work needs to be done here
 #undef min
 #undef max
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <set>
@@ -87,8 +88,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.19.00";
-const std::string strVersionDate = "2026-12-29";
+const std::string strVersionNum = "4.20.00";
+const std::string strVersionDate = "2026-12-30";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -256,7 +257,7 @@ std::string exec(const char* cmd) {
 }
 
 //Where PRIMAL is installed (the primal-server and primal-dcmtk packages, or install.bash): prim_server
-//under <root>, script rules in <root>/scripts.  Study data is not here: each receiver's folders are in
+//under <root>.  Study data is not here: each receiver's folders are in
 //conf_rec (by default under /var/opt/primal).
 #ifndef PRIM_ROOT
 #define PRIM_ROOT "/opt/primal"
@@ -943,6 +944,7 @@ int fRenameServer(const std::string& strOld, const std::string& strNew) {
     }
     const std::vector<std::pair<std::string, std::string>> vecUpdates = {
         { "server",   "UPDATE server SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
+        { "server_version", "UPDATE server_version SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "receivers", "UPDATE conf_rec SET conf_server=" + strNewSql + " WHERE conf_server=" + strOldSql + ";" },
         { "receive",  "UPDATE receive SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "process",  "UPDATE process SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
@@ -1458,6 +1460,67 @@ int fStartReceivers() {
     return 0;
 }
 
+//The storescp processes still receiving a study for this prim_server: the --fork children of its listeners, which
+//carry on after their listener has stopped.  They are the storescp processes in prim_server's own control group,
+//which is what systemd kills when prim_server exits.
+static std::vector<int> fReceivingNow() {
+    auto readAll = [](const std::string& strPath) {
+        std::ifstream in(strPath);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    std::vector<int> vecFound;
+    const std::string strOurs = readAll("/proc/self/cgroup");
+    std::error_code ec;
+    for(fs::directory_iterator it("/proc", ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string strPid = it->path().filename().string();
+        if(!std::all_of(strPid.begin(), strPid.end(), [](unsigned char c) { return std::isdigit(c); })) {
+            continue;
+        }
+        const std::string strDir = "/proc/" + strPid;
+        if(readAll(strDir + "/comm") != "storescp\n" || readAll(strDir + "/cgroup") != strOurs) {
+            continue;
+        }
+        //Finished ones not collected yet (state Z) don't count.
+        const std::string strStat = readAll(strDir + "/stat");
+        const std::size_t posEnd = strStat.rfind(')');
+        if(posEnd == std::string::npos || posEnd + 2 >= strStat.size() || strStat[posEnd + 2] == 'Z') {
+            continue;
+        }
+        vecFound.push_back(atoi(strPid.c_str()));
+    }
+    return vecFound;
+}
+
+//When prim_server stops: wait for the studies still coming in, so they aren't cut off.  Not for ever: a sender that
+//hangs would keep prim_server from stopping, and systemd kills it after TimeoutStopSec (prim_server.service),
+//which must be longer than this.
+#ifndef PRIM_DRAIN_SECONDS
+#define PRIM_DRAIN_SECONDS 600
+#endif
+static void fWaitForReceives() {
+    const auto tpDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(PRIM_DRAIN_SECONDS);
+    std::size_t intLast = 0;
+    while(true) {
+        const std::size_t intNow = fReceivingNow().size();
+        if(intNow == 0) {
+            if(intLast > 0) {
+                fWriteLog("The studies that were coming in have finished.", "/var/log/primal/primal.log");
+            }
+            return;
+        }
+        if(std::chrono::steady_clock::now() >= tpDeadline) {
+            fWriteLog("WARNING: " + std::to_string(intNow) + " connection(s) are still sending after " + std::to_string(PRIM_DRAIN_SECONDS)
+                      + " seconds; stopping without them.  Their studies may be incomplete.", "/var/log/primal/primal.log");
+            return;
+        }
+        if(intNow != intLast) {
+            fWriteLog("Waiting for " + std::to_string(intNow) + " connection(s) still sending studies.  No new ones are taken.", "/var/log/primal/primal.log");
+            intLast = intNow;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+}
+
 int fRecShutdown() {
     std::string strLogMessage, strCMD;
 
@@ -1467,7 +1530,7 @@ int fRecShutdown() {
     //Ask each storescp we started to stop gracefully first (SIGTERM) so it can
     //finish any in-flight association and close files cleanly.  The lock keeps the disk watch from
     //starting a paused one meanwhile.
-    std::lock_guard<std::mutex> lockListeners(g_mtxListeners);
+    std::unique_lock<std::mutex> lockListeners(g_mtxListeners);
     for(auto& listener : g_mapListeners) {
         listener.second.bPaused = false;
     }
@@ -1486,6 +1549,8 @@ int fRecShutdown() {
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
         exec(strCMD.c_str());
     }
+    lockListeners.unlock();
+    fWaitForReceives();
     strLogMessage="Finished stopping the processes.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
@@ -3912,9 +3977,10 @@ int fRuleDateTime(const std::string& strPUID, const ProcRule& rule, const fs::pa
     return 0;
 }
 
-//Script rules run a program from this folder; the rule's Tag is its file name.
+//Script rules run a program from this folder and nowhere else; the rule's Tag is its file name.  The administrator makes
+//the folder and puts the scripts there: no package installs anything in it.
 #ifndef PRIM_SCRIPT_DIR
-#define PRIM_SCRIPT_DIR PRIM_ROOT "/scripts"
+#define PRIM_SCRIPT_DIR "/usr/local/primal"
 #endif
 //How long a script may run before it is stopped (and the rule fails).
 #ifndef PRIM_SCRIPT_TIMEOUT
@@ -3926,7 +3992,7 @@ static bool fValidScriptName(const std::string& strName) {
     return !strName.empty() && strName != "." && strName != ".." && strName.find('/') == std::string::npos && strName.find('\0') == std::string::npos;
 }
 
-//Script rule: run /usr/local/scripts/<Tag> once for a study folder, at the rule's place in rule order:
+//Script rule: run PRIM_SCRIPT_DIR/<Tag> once for a study folder, at the rule's place in rule order:
 //    <script> <study folder> <PUID> [<Action Value>]
 //run directly (no shell), from inside the study folder, with PRIMAL_PUID, PRIMAL_STUDY_DIR,
 //PRIMAL_DEST (0 for the shared study, else the destination's number), PRIMAL_RULE and PRIMAL_SERVERNAME set in its
@@ -3943,7 +4009,7 @@ int fRuleScript(const std::string& strPUID, const ProcRule& rule, const fs::path
     }
     const fs::path scriptPath = fs::path(PRIM_SCRIPT_DIR) / strScript;
     if(access(scriptPath.c_str(), X_OK) != 0) {
-        fWriteLog(strPUID + " PROC " + rule.strName + " script " + scriptPath.string() + " does not exist or is not executable.", "/var/log/primal/primal.log");
+        fWriteLog(strPUID + " PROC " + rule.strName + " script " + scriptPath.string() + (access(scriptPath.c_str(), F_OK) != 0 ? " does not exist: put the script there on this server." : " is not executable: chmod 755 it."), "/var/log/primal/primal.log");
         return -1;
     }
     std::vector<std::string> vecArgs = { scriptPath.string(), dirPath.string(), strPUID };
@@ -8333,7 +8399,7 @@ static void fAfterProcessing(MYSQL* mconnect, const std::string& strPUID, const 
     fProcQuery(mconnect, "UPDATE process SET complete=1, tendproc=NOW() WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
     //One send row per active destination of the receiver.  fSend sends each from
     //<out_dir>/<PUID>.<dest> if processing made a copy for it, else <out_dir>/<PUID>.
-    //A script rule may queue the sends itself (get_key_image.bash queues its key image,
+    //A script rule may queue the sends itself (for example, one that makes key images,
     //held for HL7); then the receiver's destinations aren't queued, so the files that came
     //in (e.g. the presentation state) aren't sent as well.
     long lngScriptSends = 0;
@@ -10221,7 +10287,7 @@ void fSend() {
                                     mysql_free_result(result3);
                                     //This destination's own folder (its copy, if processing made one) when the send row has it;
                                     //resends and older rows without one use the destination's copy in out_dir
-                                    //(<PUID>.<dest>, where a script rule such as the key image script puts
+                                    //(<PUID>.<dest>, where a script rule puts
                                     //what it makes) or <PUID>, as the regular branch does, and otherwise the
                                     //study's image location.
                                     if(!strSLocation.empty() && fs::is_directory(strSLocation)) {
@@ -10952,6 +11018,74 @@ static int fDecryptCommand(const std::string& strPath, const std::string& strOut
     return 0;
 }
 
+//---------------------------------------------------------------------------------------------------
+//Upgrades with something to do.  PRIM_ROOT/share/versions.conf (packaged) lists the versions that can't just be
+//started: "<version> <what>".  prim_server doesn't run after an upgrade past one of them until the upgrade is
+//finished: the web pages' Finish button (upgrade.php), or primal_setup, puts the version in server_version.
+//Any other upgrade is started as it is.
+//---------------------------------------------------------------------------------------------------
+#ifndef PRIM_VERSION_FILE
+#define PRIM_VERSION_FILE "/etc/primal/primal.version"
+#endif
+#ifndef PRIM_VERSIONS_LIST
+#define PRIM_VERSIONS_LIST PRIM_ROOT "/share/versions.conf"
+#endif
+//A version as numbers: "6.02.00" is {6, 2, 0}.  {0, 0, 0} for anything else.
+static std::array<int, 3> fVersionParts(const std::string& strVersion) {
+    std::array<int, 3> arrParts = { 0, 0, 0 };
+    if(sscanf(strVersion.c_str(), "%d.%d.%d", &arrParts[0], &arrParts[1], &arrParts[2]) != 3) {
+        return { 0, 0, 0 };
+    }
+    return arrParts;
+}
+//Returns 0 when prim_server may run, otherwise the exit status (78: the service isn't started again by itself).
+static int fUpgradeHold() {
+    std::string strInstalled, strLine;
+    std::ifstream inVersion(PRIM_VERSION_FILE);
+    std::getline(inVersion, strInstalled);
+    trim(strInstalled);
+    std::ifstream inList(PRIM_VERSIONS_LIST);
+    if(strInstalled.empty() || !inList) {
+        fWriteLog(std::string("ERROR: Can't read ") + (strInstalled.empty() ? PRIM_VERSION_FILE : PRIM_VERSIONS_LIST) + ".  Install the primal-server package again.",
+                  "/var/log/primal/primal.log");
+        return 78;
+    }
+    MYSQL* mconnect = connectMainDB("", "SRV");
+    if(!mconnect) {
+        return 1;
+    }
+    //No table or no row: nothing was ever finished on this server.  Any other error: try again.
+    std::string strDone;
+    const std::string strQuery = "SELECT version_done FROM server_version WHERE servername = '" + fSqlEscape(mconnect, fServerName()) + "';";
+    if(mysql_query(mconnect, strQuery.c_str()) == 0) {
+        if(MYSQL_RES* result = mysql_store_result(mconnect)) {
+            if(MYSQL_ROW row = mysql_fetch_row(result)) {
+                strDone = fRowStr(row, 0);
+            }
+            mysql_free_result(result);
+        }
+    } else if(mysql_errno(mconnect) != 1146) {
+        fWriteLog("SRV  SQL Error: " + std::string(mysql_error(mconnect)), "/var/log/primal/primal.log");
+        mysql_close(mconnect);
+        return 1;
+    }
+    mysql_close(mconnect);
+    while(std::getline(inList, strLine)) {
+        trim(strLine);
+        if(strLine.empty() || strLine[0] == '#') {
+            continue;
+        }
+        const std::string strVersion = strLine.substr(0, strLine.find_first_of(" \t"));
+        if(fVersionParts(strVersion) > fVersionParts(strDone) && fVersionParts(strVersion) <= fVersionParts(strInstalled)) {
+            fWriteLog("PRIMAL " + strInstalled + " is installed, but its upgrade isn't finished, so prim_server doesn't run yet.  Log in to the web pages as primal"
+                      " and follow the steps.", "/var/log/primal/primal.log");
+            std::cerr << "PRIMAL's upgrade isn't finished.  Log in to the web pages as primal and follow the steps." << std::endl;
+            return 78;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char* argv[]) {
     std::string strLogMessage;
 
@@ -10996,7 +11130,13 @@ int main(int argc, char* argv[]) {
 
     //Every receive, process and send row is tagged with this server's name; refuse to run without a
     //usable one, or if it clashes with another server's registration.
-    if(!fCheckServerName() || !fRegisterServer()) {
+    if(!fCheckServerName()) {
+        return 1;
+    }
+    if(const int intExit = fUpgradeHold()) {
+        return intExit;
+    }
+    if(!fRegisterServer()) {
         return 1;
     }
     if(const int intExit = fCheckFolders()) {
